@@ -1,0 +1,149 @@
+//! The decision model: a small, fast model for bounded yes/no questions, so the
+//! big planner does not have to run for them. Today it answers one question:
+//! "does the screen show the task is complete?", asked after each round of
+//! actions. It runs against the Anthropic API (Haiku) or any local
+//! OpenAI-compatible server (Ollama, LM Studio, vLLM) that accepts images.
+//!
+//! It is advisory: any failure returns `None` and the planner carries on.
+
+use crate::capture::Frame;
+use crate::settings::{self, Settings};
+use serde_json::{json, Value};
+use std::time::Duration;
+
+const SYSTEM: &str = "You check whether a computer task has been completed, from a screenshot. Answer with exactly one word: yes or no. Answer yes only if the screenshot clearly shows the task is finished.";
+
+fn question(task: &str, done: &[String]) -> String {
+    let steps = if done.is_empty() { "none".to_string() } else { done.join("; ") };
+    format!("Task: {task}\nActions already taken: {steps}\nDoes the screenshot show the task is complete? Answer yes or no.")
+}
+
+/// `Some(true)` for yes, `Some(false)` for no, `None` if the reply is neither.
+fn parse_yes_no(reply: &str) -> Option<bool> {
+    let w = reply.trim().trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    if w.starts_with("yes") {
+        Some(true)
+    } else if w.starts_with("no") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn ask_anthropic(base: &str, key: &str, model: &str, q: &str, jpeg_b64: &str) -> Option<bool> {
+    let body = json!({
+        "model": model, "max_tokens": 4, "system": SYSTEM,
+        "messages": [{ "role": "user", "content": [
+            { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": jpeg_b64 } },
+            { "type": "text", "text": q }
+        ]}]
+    });
+    let v: Value = ureq::post(&format!("{base}/v1/messages"))
+        .set("x-api-key", key)
+        .set("anthropic-version", "2023-06-01")
+        .timeout(Duration::from_secs(8))
+        .send_json(body)
+        .ok()?
+        .into_json()
+        .ok()?;
+    parse_yes_no(v["content"][0]["text"].as_str()?)
+}
+
+fn ask_openai_compatible(base: &str, model: &str, q: &str, jpeg_b64: &str) -> Option<bool> {
+    let body = json!({
+        "model": model, "max_tokens": 4, "temperature": 0,
+        "messages": [
+            { "role": "system", "content": SYSTEM },
+            { "role": "user", "content": [
+                { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{jpeg_b64}") } },
+                { "type": "text", "text": q }
+            ]}
+        ]
+    });
+    let v: Value = ureq::post(&format!("{}/chat/completions", base.trim_end_matches('/')))
+        .timeout(Duration::from_secs(20))
+        .send_json(body)
+        .ok()?
+        .into_json()
+        .ok()?;
+    parse_yes_no(v["choices"][0]["message"]["content"].as_str()?)
+}
+
+/// Ask whether the task looks complete. `None` means "unknown, keep planning".
+pub fn task_done(s: &Settings, task: &str, done: &[String], frame: &Frame) -> Option<bool> {
+    let q = question(task, done);
+    match s.decision.as_str() {
+        "api" => {
+            let key = settings::api_key()?;
+            ask_anthropic("https://api.anthropic.com", &key, &s.decision_model, &q, &frame.jpeg_b64)
+        }
+        "local" => ask_openai_compatible(&s.local_url, &s.decision_model, &q, &frame.jpeg_b64),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn reads_yes_and_no() {
+        assert_eq!(parse_yes_no("Yes"), Some(true));
+        assert_eq!(parse_yes_no(" yes."), Some(true));
+        assert_eq!(parse_yes_no("No"), Some(false));
+        assert_eq!(parse_yes_no("Not sure"), Some(false)); // starts with "no": err on the side of planning
+        assert_eq!(parse_yes_no("maybe"), None);
+        assert_eq!(parse_yes_no(""), None);
+    }
+
+    /// One-shot HTTP server: returns `reply` and hands back the request body it saw.
+    fn mock(reply: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let (mut sock, _) = l.accept().unwrap();
+            let mut r = BufReader::new(sock.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                if line.to_lowercase().starts_with("content-length:") {
+                    len = line[15..].trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0u8; len];
+            r.read_exact(&mut body).unwrap();
+            write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.len(), reply).unwrap();
+            String::from_utf8(body).unwrap()
+        });
+        (url, h)
+    }
+
+    #[test]
+    fn anthropic_round_trip() {
+        let (url, seen) = mock(r#"{"content":[{"type":"text","text":"Yes"}]}"#);
+        assert_eq!(ask_anthropic(&url, "k", "claude-haiku-5-5", "q", "QUJD"), Some(true));
+        let body: Value = serde_json::from_str(&seen.join().unwrap()).unwrap();
+        assert_eq!(body["model"], "claude-haiku-5-5");
+        assert_eq!(body["messages"][0]["content"][0]["source"]["data"], "QUJD");
+    }
+
+    #[test]
+    fn local_round_trip() {
+        let (url, seen) = mock(r#"{"choices":[{"message":{"content":"no"}}]}"#);
+        assert_eq!(ask_openai_compatible(&url, "llava", "q", "QUJD"), Some(false));
+        let body: Value = serde_json::from_str(&seen.join().unwrap()).unwrap();
+        assert_eq!(body["messages"][1]["content"][0]["image_url"]["url"], "data:image/jpeg;base64,QUJD");
+    }
+
+    #[test]
+    fn failures_are_unknown_not_errors() {
+        // Nothing is listening on this port.
+        assert_eq!(ask_openai_compatible("http://127.0.0.1:9", "m", "q", "QUJD"), None);
+    }
+}

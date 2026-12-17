@@ -1,0 +1,382 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { Mark, STATE_WORD, type BuddyState } from "./components/Mark";
+
+type Mode = "dry-run" | "background" | "drive";
+interface Step { text: string; ms: number; status?: string }
+interface Cfg { backend: "cli" | "api"; cli_model: string; api_model: string; vision: boolean; decision: "off" | "api" | "local"; decision_model: string; local_url: string; cli_found: string | null; has_api_key: boolean }
+type VoiceEvent =
+  | { kind: "listening" }
+  | { kind: "partial"; text: string }
+  | { kind: "final"; text: string }
+  | { kind: "empty" }
+  | { kind: "error"; message: string };
+type PlanEvent =
+  | { kind: "step"; text: string; ms: number; status: string }
+  | { kind: "confirm"; reason: string; text: string }
+  | { kind: "note"; text: string }
+  | { kind: "done"; ms: number }
+  | { kind: "error"; message: string };
+interface RunResult { matched: boolean; heard: string; steps: Step[]; error: string | null }
+interface Run {
+  id: number;
+  title: string;
+  phase: "running" | "done" | "error" | "unmatched";
+  steps: Step[];
+  shown: number; // steps revealed so far
+  note?: string;
+  elapsed: number;
+}
+
+
+// ?demo=<name> pre-fills the UI with sample data. Used to render README screenshots.
+const DEMO = typeof location !== "undefined" ? new URLSearchParams(location.search).get("demo") : null;
+const DEMO_CFG: Cfg = {
+  backend: "cli", cli_model: "haiku", api_model: "claude-haiku-5-5", vision: true, decision: "api",
+  decision_model: "claude-haiku-5-5", local_url: "http://127.0.0.1:11434/v1",
+  cli_found: "C:\\Users\\you\\.vscode\\extensions\\claude-code\\claude.exe", has_api_key: true,
+};
+const mk = (title: string, phase: Run["phase"], steps: Step[], note?: string, elapsed = 0): Run => ({ id: 1, title, phase, steps, shown: 999, note, elapsed });
+const DEMO_RUNS: Record<string, Run> = {
+  instant: mk("scroll down", "done", [{ text: "Heard \u201cscroll down\u201d", ms: 0.4, status: "ok" }, { text: "Scrolled down 3 notches", ms: 2, status: "ok" }], undefined, 0),
+  plan: mk("click the Start button", "done", [
+    { text: "Heard \u201cclick the Start button\u201d", ms: 0.6, status: "ok" },
+    { text: "Looked at the screen (1280\u00d7720)", ms: 1900, status: "ok" },
+    { text: "Plan started", ms: 4300, status: "ok" },
+    { text: "Clicked at 381, 700", ms: 4310, status: "ok" },
+    { text: "Checked: task complete (640 ms)", ms: 5900, status: "ok" },
+  ], undefined, 6.2),
+  confirm: mk("close this window", "running", [
+    { text: "Heard \u201cclose this window\u201d", ms: 0.5, status: "ok" },
+    { text: "Plan started", ms: 4200, status: "ok" },
+  ]),
+  error: mk("Voice", "error", [], "Turn on Online speech recognition: Windows Settings > Privacy & security > Speech."),
+};
+
+const MODES: { id: Mode; label: string; blurb: string }[] = [
+  { id: "dry-run", label: "Dry-run", blurb: "Shows what would run. Nothing is touched." },
+  { id: "background", label: "Background", blurb: "Runs like Drive for now. True background input is coming." },
+  { id: "drive", label: "Drive", blurb: "Controls the focused app with real mouse and keyboard input." },
+];
+
+const fmt = (ms: number) => (ms < 1 ? "<1 ms" : ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`);
+const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
+function StatesStrip() {
+  const all: BuddyState[] = ["idle", "listening", "thinking", "working", "waiting", "paused", "error", "done"];
+  return (
+    <div className="strip">
+      {all.map((st) => (
+        <div key={st} className="strip-cell">
+          <Mark state={st} size={44} />
+          <span>{st[0].toUpperCase() + st.slice(1)}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export default function App() {
+  if (DEMO === "states") return <StatesStrip />;
+  const [text, setText] = useState(DEMO === "listening" ? "open notepad and type hello" : "");
+  const [mode, setMode] = useState<Mode>(DEMO === "plan" ? "drive" : DEMO === "dry" ? "dry-run" : "drive");
+  const [run, setRun] = useState<Run | null>(DEMO ? DEMO_RUNS[DEMO] ?? null : null);
+  const [history, setHistory] = useState<Run[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [view, setView] = useState<"main" | "settings">(DEMO === "settings" ? "settings" : "main");
+  const [cfg, setCfg] = useState<Cfg | null>(DEMO ? DEMO_CFG : null);
+  const [confirm, setConfirm] = useState<{ reason: string; text: string } | null>(DEMO === "confirm" ? { reason: "Alt+F4 closes the current window", text: "press alt+f4" } : null);
+  const planId = useRef(0);
+  const [listening, setListening] = useState(DEMO === "listening");
+  const submitRef = useRef<(phrase?: string) => void>(() => {});
+  const inputRef = useRef<HTMLInputElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const nextId = useRef(1);
+
+  // Keep the native window exactly as tall as the content.
+  useLayoutEffect(() => {
+    const el = rootRef.current!;
+    const fit = () => invoke("fit_window", { height: Math.ceil(el.getBoundingClientRect().height) }).catch(() => {});
+    const ro = new ResizeObserver(fit);
+    ro.observe(el);
+    fit();
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+    const un = listen("focus-input", () => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    });
+    return () => void un.then((f) => f());
+  }, []);
+
+  useEffect(() => {
+    if (!DEMO) invoke<Cfg>("get_settings").then(setCfg).catch(() => {});
+    const un = listen<PlanEvent>("plan", ({ payload: e }) => {
+      const id = planId.current;
+      const upd = (f: (r: Run) => Run) => setRun((r) => (r && r.id === id ? f(r) : r));
+      if (e.kind === "step") upd((r) => ({ ...r, steps: [...r.steps, { text: e.text, ms: e.ms, status: e.status }], shown: 999 }));
+      else if (e.kind === "confirm") setConfirm({ reason: e.reason, text: e.text });
+      else if (e.kind === "note") upd((r) => ({ ...r, note: e.text }));
+      else if (e.kind === "error") upd((r) => ({ ...r, phase: "error", note: e.message }));
+      else if (e.kind === "done") { setConfirm(null); upd((r) => ({ ...r, phase: r.phase === "error" ? "error" : "done", elapsed: e.ms / 1000 })); }
+    });
+    return () => void un.then((f) => f());
+  }, []);
+
+  useEffect(() => {
+    const un = listen<VoiceEvent>("voice", ({ payload: e }) => {
+      if (e.kind === "listening") { setListening(true); setText(""); }
+      else if (e.kind === "partial") setText(e.text);
+      else if (e.kind === "final") { setListening(false); setText(e.text); submitRef.current(e.text); }
+      else if (e.kind === "empty") { setListening(false); setText(""); }
+      else {
+        setListening(false);
+        setRun({ id: nextId.current++, title: "Voice", phase: "error", steps: [], shown: 0, elapsed: 0, note: e.message });
+      }
+    });
+    return () => void un.then((f) => f());
+  }, []);
+
+  // Reveal steps one by one.
+  useEffect(() => {
+    if (!run || run.phase !== "running" || run.shown >= run.steps.length) return;
+    const t = setTimeout(() => setRun((r) => (r ? { ...r, shown: r.shown + 1 } : r)), 140);
+    return () => clearTimeout(t);
+  }, [run]);
+
+  const buddy: BuddyState = listening ? "listening" : busy ? "working" : !run ? "idle" : run.phase === "error" || run.phase === "unmatched" ? "error" : run.phase === "done" ? "done" : "working";
+  const status: BuddyState = listening ? "listening" : busy ? "working" : run?.phase === "unmatched" ? "waiting" : buddy;
+
+  const submit = useCallback(async (override?: string) => {
+    const phrase = (override ?? text).trim();
+    if (!phrase || busy) return;
+    setBusy(true);
+    const id = nextId.current++;
+    const t0 = performance.now();
+    if (run) setHistory((h) => [run, ...h].slice(0, 4));
+    setRun({ id, title: phrase, phase: "running", steps: [], shown: 0, elapsed: 0 });
+    try {
+      const res = await invoke<RunResult>("run_text", { text: phrase, mode });
+      const elapsed = (performance.now() - t0) / 1000;
+      if (!res.matched) {
+        planId.current = id;
+        setText("");
+        setRun({ id, title: phrase, phase: "running", steps: [{ text: `Heard \u201c${phrase}\u201d`, ms: elapsed * 1000, status: "ok" }], shown: 999, elapsed: 0 });
+        await invoke("plan_text", { text: phrase, mode });
+        return;
+      } else {
+        setRun({ id, title: res.heard, phase: res.error ? "error" : "done", steps: res.steps, shown: 0, elapsed, note: res.error ?? undefined });
+        // finish revealing even though phase is no longer "running"
+        res.steps.forEach((_, i) => setTimeout(() => setRun((r) => (r && r.id === id ? { ...r, shown: i + 1 } : r)), 140 * (i + 1)));
+      }
+      setText("");
+    } catch (e) {
+      setRun({ id, title: phrase, phase: "error", steps: [], shown: 0, elapsed: 0, note: String(e) });
+    } finally {
+      setBusy(false);
+      inputRef.current?.focus();
+    }
+  }, [text, mode, busy, run]);
+  submitRef.current = submit;
+
+  const blurb = MODES.find((m) => m.id === mode)!.blurb;
+
+  return (
+    <div className="shell" ref={rootRef}>
+      <div className="popover">
+        <header data-tauri-drag-region>
+          <div className="brand" data-tauri-drag-region>
+            <Mark state={buddy} size={22} />
+            <span className="title">OpenDive</span>
+          </div>
+          <div className="status">
+            {status !== "idle" && (
+              <>
+                <i className={`dot dot-${status}`} />
+                <span>{STATE_WORD[status]}</span>
+              </>
+            )}
+          </div>
+          <button className="icon-btn" title="Settings" onClick={() => setView(view === "main" ? "settings" : "main")}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" /></svg>
+          </button>
+          <button className="icon-btn" title="Hide (Ctrl+Space)" onClick={() => invoke("hide_window")}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+              <path d="M6 12h12" />
+            </svg>
+          </button>
+        </header>
+
+        {view === "settings" && cfg ? (
+          <SettingsPanel cfg={cfg} onSaved={(c) => { setCfg(c); setView("main"); }} />
+        ) : (<>
+        <form className="field" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+          <button type="button" className={`mic ${listening ? "live" : ""}`} title={listening ? "Stop listening" : "Talk (Ctrl+Shift+Space)"} onClick={() => invoke(listening ? "stop_listening" : "start_listening")}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" stroke="currentColor" strokeWidth="2" fill="none" strokeLinecap="round" /></svg>
+          </button>
+          <input
+            ref={inputRef}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            placeholder={listening ? "Listening…" : "Ask OpenDive to do something"}
+            spellCheck={false}
+            autoComplete="off"
+          />
+          <kbd>^⇧Space</kbd>
+        </form>
+
+        <div className="segments" role="tablist">
+          {MODES.map((m) => (
+            <button key={m.id} role="tab" aria-selected={mode === m.id} className={mode === m.id ? "on" : ""} onClick={() => setMode(m.id)}>
+              {m.label}
+            </button>
+          ))}
+        </div>
+        <p className="blurb">{blurb}</p>
+
+        <hr />
+
+        {run ? (
+          <section>
+            <h6>Now</h6>
+            <RunCard run={run} busy={busy || run.phase === "running"} confirm={confirm} />
+          </section>
+        ) : (
+          <section className="empty">
+            <h6>Try</h6>
+            <ul>
+              {["scroll down", "next tab", "press ctrl+t", "type hello world", "zoom in"].map((s) => (
+                <li key={s}><button onClick={() => { setText(s); inputRef.current?.focus(); }}>{s}</button></li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {history.length > 0 && (
+          <section>
+            <h6>Earlier</h6>
+            <ul className="history">
+              {history.map((h) => (
+                <li key={h.id}>
+                  <span className={`mini ${h.phase}`} />
+                  <span className="t">{h.title}</span>
+                  <span className="mono dim">{h.steps.at(-1) ? fmt(h.steps.at(-1)!.ms) : ""}</span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+        </>)}
+      </div>
+    </div>
+  );
+}
+
+function RunCard({ run, busy, confirm }: { run: Run; busy: boolean; confirm: { reason: string; text: string } | null }) {
+  const failed = run.phase === "error" || run.phase === "unmatched";
+  return (
+    <div className="card">
+      <div className="card-head">
+        <strong className="card-title">{run.title}</strong>
+        <span className="mono dim">{clock(run.elapsed)}</span>
+        <button className="stop" disabled={!busy} onClick={() => invoke("cancel_run")}><i />Stop</button>
+      </div>
+      <ol className="steps">
+        {run.steps.slice(0, run.shown).map((s, i) => (
+          <li key={i} className={`done ${s.status ?? ""}`}>
+            <span className={`mark ${s.status === "blocked" ? "bang" : ""}`}>{s.status === "blocked" ? "!" : <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3.2" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12.5l4.5 4.5L19 7" /></svg>}</span>
+            <span className="label">{s.text}</span>
+            <span className="mono dim">{fmt(s.ms)}</span>
+          </li>
+        ))}
+        {run.phase === "running" && !confirm && (
+          <li className="active"><span className="mark ring" /><span className="label strong">Working</span></li>
+        )}
+        {confirm && (
+          <li className="confirm">
+            <div className="confirm-box">
+              <strong>Allow {confirm.text}?</strong>
+              <p>{confirm.reason}</p>
+              <div className="confirm-actions">
+                <button className="btn primary" onClick={() => invoke("answer_confirm", { allow: true })}>Allow</button>
+                <button className="btn" onClick={() => invoke("answer_confirm", { allow: false })}>Skip</button>
+              </div>
+            </div>
+          </li>
+        )}
+        {failed && !confirm && (
+          <li className="fail">
+            <span className="mark bang">!</span>
+            <span className="label">{run.note ?? "Something went wrong"}</span>
+            {run.note?.includes("Online speech") && <button className="btn" onClick={() => invoke("open_privacy_settings", { page: "speech" })}>Open settings</button>}
+            {run.note?.includes("microphone") && <button className="btn" onClick={() => invoke("open_privacy_settings", { page: "microphone" })}>Open settings</button>}
+          </li>
+        )}
+      </ol>
+    </div>
+  );
+}
+
+function SettingsPanel({ cfg, onSaved }: { cfg: Cfg; onSaved: (c: Cfg) => void }) {
+  const [backend, setBackend] = useState(cfg.backend);
+  const [cliModel, setCliModel] = useState(cfg.cli_model);
+  const [apiModel, setApiModel] = useState(cfg.api_model);
+  const [vision, setVision] = useState(cfg.vision);
+  const [decision, setDecision] = useState(cfg.decision);
+  const [decisionModel, setDecisionModel] = useState(cfg.decision_model);
+  const [localUrl, setLocalUrl] = useState(cfg.local_url);
+  const [key, setKey] = useState("");
+  const [err, setErr] = useState("");
+  const save = async () => {
+    try {
+      onSaved(await invoke<Cfg>("save_settings", { backend, cliModel, apiModel, vision, decision, decisionModel, localUrl, apiKey: key ? key : null }));
+    } catch (e) { setErr(String(e)); }
+  };
+  return (
+    <section className="settings">
+      <h6>Planner</h6>
+      <div className="segments">
+        <button className={backend === "cli" ? "on" : ""} onClick={() => setBackend("cli")}>Claude CLI</button>
+        <button className={backend === "api" ? "on" : ""} onClick={() => setBackend("api")}>Anthropic API</button>
+      </div>
+      {backend === "cli" ? (
+        <>
+          <p className="blurb">Uses your Claude login. No key needed. About 5 s to start each request.</p>
+          <label>Model<input value={cliModel} onChange={(e) => setCliModel(e.target.value)} spellCheck={false} /></label>
+          <p className={`hint ${cfg.cli_found ? "ok" : "bad"}`}>{cfg.cli_found ? `Found: ${cfg.cli_found}` : "Claude CLI not found. Install Claude Code."}</p>
+        </>
+      ) : (
+        <>
+          <p className="blurb">Fastest. The key is stored in Windows Credential Manager.</p>
+          <label>Model<input value={apiModel} onChange={(e) => setApiModel(e.target.value)} spellCheck={false} /></label>
+          <label>API key<input type="password" value={key} placeholder={cfg.has_api_key ? "Saved. Paste to replace." : "sk-ant-..."} onChange={(e) => setKey(e.target.value)} /></label>
+        </>
+      )}
+      <label className="check">
+        <input type="checkbox" checked={vision} onChange={(e) => setVision(e.target.checked)} />
+        <span>Let the model see my screen</span>
+      </label>
+      <p className="hint">{vision ? "A screenshot of your main display is sent to the model provider on every step, so it can click what it sees. Turn this off to plan from your words only." : "Off: the model plans from your words only and cannot click on-screen buttons."}</p>
+      <h6 className="sub">Fast check model</h6>
+      <div className="segments">
+        {(["off", "api", "local"] as const).map((d) => (
+          <button key={d} className={decision === d ? "on" : ""} onClick={() => setDecision(d)}>{d === "off" ? "Off" : d === "api" ? "Anthropic" : "Local"}</button>
+        ))}
+      </div>
+      <p className="hint">{decision === "off" ? "Off: the planner decides when a task is finished." : decision === "api" ? "Haiku via your API key looks at the screen after each step and stops early when the task is done." : "A local vision model (Ollama, LM Studio) does the same check offline."}</p>
+      {decision !== "off" && (
+        <label>Model<input value={decisionModel} onChange={(e) => setDecisionModel(e.target.value)} spellCheck={false} /></label>
+      )}
+      {decision === "local" && (
+        <label>Server URL<input value={localUrl} onChange={(e) => setLocalUrl(e.target.value)} spellCheck={false} /></label>
+      )}
+      {err && <p className="hint bad">{err}</p>}
+      <div className="confirm-actions"><button className="btn primary" onClick={save}>Save</button></div>
+      <p className="hint">Esc stops a run at any time.</p>
+    </section>
+  );
+}

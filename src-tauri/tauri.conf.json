@@ -1,0 +1,49 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "OpenDive",
+  "version": "0.1.0",
+  "identifier": "app.opendive.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "OpenDive",
+        "width": 392,
+        "height": 420,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "msi",
+      "nsis"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ],
+    "publisher": "OpenDive contributors",
+    "copyright": "Copyright (c) 2026 OpenDive contributors",
+    "shortDescription": "Say it. Your Windows PC does it.",
+    "longDescription": "OpenDive is an open-source desktop agent for Windows. Type or say what you want and it scrolls, clicks and types for you, using Claude to plan and, optionally, your screen to see."
+  }
+}
