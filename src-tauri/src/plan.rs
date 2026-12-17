@@ -341,15 +341,12 @@ impl Run<'_> {
             Verdict::Confirm(why) if !self.dry => {
                 let (tx, rx): (Sender<bool>, Receiver<bool>) = std::sync::mpsc::channel();
                 *self.rt.confirm_tx.lock().unwrap() = Some(tx);
-                if let Some(w) = &self.win {
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+                crate::expand(self.app); // the panel drops down so you can answer
                 emit(self.app, PlanEvent::Confirm { reason: why, text: m.heard.clone() });
                 let allow = rx.recv_timeout(Duration::from_secs(90)).unwrap_or(false);
                 *self.rt.confirm_tx.lock().unwrap() = None;
-                self.hide();
-                sleep(Duration::from_millis(200));
+                crate::collapse(self.app);
+                sleep(Duration::from_millis(250));
                 if !allow {
                     self.step("skipped", format!("Skipped {}", m.heard));
                     return Flow::Go;
@@ -400,10 +397,10 @@ pub fn run(app: &AppHandle, text: &str, mode: &str) {
         first_line_seen: false,
     };
 
-    // The popover steps aside so focus returns to the app you were using.
-    r.hide();
-    sleep(Duration::from_millis(180));
+    // Shrink to the pill so focus returns to the app you were using.
     if !dry {
+        crate::collapse(app);
+        sleep(Duration::from_millis(250));
         r.fg = input::foreground_app();
     }
 
@@ -427,8 +424,13 @@ pub fn run(app: &AppHandle, text: &str, mode: &str) {
 
     for round in 0..rounds {
         // Look.
+        // The pill steps out of the way for the screenshot, then returns.
         let frame = if s.vision {
-            match capture::grab() {
+            r.hide();
+            sleep(Duration::from_millis(120));
+            let shot = capture::grab();
+            r.show();
+            match shot {
                 Ok(f) => Some(f),
                 Err(e) => {
                     error = Some(e);
@@ -452,10 +454,6 @@ pub fn run(app: &AppHandle, text: &str, mode: &str) {
                 }
             }
         }
-        if dry {
-            r.show(); // nothing will be clicked, so the popover can come back right away
-        }
-
         let mut prompt = format!("Foreground app: {}\nTask: {}", r.fg.as_deref().unwrap_or("unknown"), text.trim());
         if let Some(f) = &frame {
             prompt.push_str(&format!("\nScreenshot size: {}x{} pixels.", f.w, f.h));
@@ -509,8 +507,10 @@ pub fn run(app: &AppHandle, text: &str, mode: &str) {
     } else if let Some(e) = error {
         emit(app, PlanEvent::Error { message: e });
     }
-    r.show();
     emit(app, PlanEvent::Done { ms: r.ms() });
+    if dry {
+        crate::expand(app); // a dry run is for reading: show the result
+    }
 }
 
 #[cfg(test)]

@@ -51,6 +51,8 @@ const DEMO_RUNS: Record<string, Run> = {
     { text: "Heard \u201cclose this window\u201d", ms: 0.5, status: "ok" },
     { text: "Plan started", ms: 4200, status: "ok" },
   ]),
+  pillwork: mk("open notepad", "running", [{ text: "Looked at the screen (1280\u00d7720)", ms: 1900, status: "ok" }]),
+  pilldone: mk("scroll down", "done", [{ text: "Scrolled down 3 notches", ms: 2, status: "ok" }]),
   error: mk("Voice", "error", [], "Turn on Online speech recognition: Windows Settings > Privacy & security > Speech."),
 };
 
@@ -79,7 +81,7 @@ function StatesStrip() {
 
 export default function App() {
   if (DEMO === "states") return <StatesStrip />;
-  const [text, setText] = useState(DEMO === "listening" ? "open notepad and type hello" : "");
+  const [text, setText] = useState(DEMO === "listening" || DEMO === "pilllisten" ? "open notepad and type hello" : "");
   const [mode, setMode] = useState<Mode>(DEMO === "plan" ? "drive" : DEMO === "dry" ? "dry-run" : "drive");
   const [run, setRun] = useState<Run | null>(DEMO ? DEMO_RUNS[DEMO] ?? null : null);
   const [history, setHistory] = useState<Run[]>([]);
@@ -88,30 +90,59 @@ export default function App() {
   const [cfg, setCfg] = useState<Cfg | null>(DEMO ? DEMO_CFG : null);
   const [confirm, setConfirm] = useState<{ reason: string; text: string } | null>(DEMO === "confirm" ? { reason: "Alt+F4 closes the current window", text: "press alt+f4" } : null);
   const planId = useRef(0);
-  const [listening, setListening] = useState(DEMO === "listening");
+  const [listening, setListening] = useState(DEMO === "listening" || DEMO === "pilllisten");
+  const [expanded, setExpanded] = useState(DEMO ? !DEMO.startsWith("pill") : false);
+  const [flash, setFlash] = useState(DEMO === "pilldone");
   const submitRef = useRef<(phrase?: string) => void>(() => {});
   const inputRef = useRef<HTMLInputElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const nextId = useRef(1);
 
-  // Keep the native window exactly as tall as the content.
+  // The native window always matches the page: a small pill, or the full panel.
   useLayoutEffect(() => {
     const el = rootRef.current!;
-    const fit = () => invoke("fit_window", { height: Math.ceil(el.getBoundingClientRect().height) }).catch(() => {});
+    const fit = () => {
+      const r = el.getBoundingClientRect();
+      invoke("set_layout", { expanded, width: Math.ceil(r.width), height: Math.ceil(r.height) }).catch(() => {});
+    };
     const ro = new ResizeObserver(fit);
     ro.observe(el);
     fit();
     return () => ro.disconnect();
+  }, [expanded]);
+
+  const collapseNow = useCallback(() => {
+    setExpanded(false);
+    invoke("collapse_window").catch(() => {});
   }, []);
 
   useEffect(() => {
-    inputRef.current?.focus();
-    const un = listen("focus-input", () => {
-      inputRef.current?.focus();
-      inputRef.current?.select();
-    });
-    return () => void un.then((f) => f());
+    const focusInput = () => setTimeout(() => { inputRef.current?.focus(); inputRef.current?.select(); }, 60);
+    const a = listen("expand", () => { setExpanded(true); focusInput(); });
+    const b = listen("collapse", () => setExpanded(false));
+    return () => { void a.then((f) => f()); void b.then((f) => f()); };
   }, []);
+
+  useEffect(() => {
+    if (expanded) inputRef.current?.focus();
+  }, [expanded]);
+
+  // Esc tucks the panel away when nothing is running (while running, Esc stops the run).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && expanded && !busy && !listening) collapseNow();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [expanded, busy, listening, collapseNow]);
+
+  // "Done" lingers on the pill for a few seconds.
+  useEffect(() => {
+    if (run?.phase !== "done" || DEMO) return;
+    setFlash(true);
+    const t = setTimeout(() => setFlash(false), 4000);
+    return () => clearTimeout(t);
+  }, [run?.phase, run?.id]);
 
   useEffect(() => {
     if (!DEMO) invoke<Cfg>("get_settings").then(setCfg).catch(() => {});
@@ -183,10 +214,26 @@ export default function App() {
   }, [text, mode, busy, run]);
   submitRef.current = submit;
 
+  const working = busy || run?.phase === "running";
+  const lastStep = run?.steps.at(-1)?.text;
+  const pillText = listening ? (text || "Listening\u2026")
+    : working ? (confirm ? "Waiting for you" : lastStep ?? "Working\u2026")
+    : run?.phase === "error" ? "Something went wrong"
+    : flash ? "Done"
+    : "OpenDive";
+  const pillClass = listening ? "listening" : working ? "working" : run?.phase === "error" ? "error" : flash ? "done" : "idle";
+
   const blurb = MODES.find((m) => m.id === mode)!.blurb;
 
   return (
-    <div className="shell" ref={rootRef}>
+    <div className="shell notch" ref={rootRef}>
+      {!expanded ? (
+        <div className={`pill ${pillClass}`} role="button" title="Open OpenDive (Ctrl+Space)" onClick={() => setExpanded(true)}>
+          <Mark state={buddy} size={18} />
+          <span className="pill-text">{pillText}</span>
+          {(working || listening) && <i className="pill-dots"><b /><b /><b /></i>}
+        </div>
+      ) : (
       <div className="popover">
         <header data-tauri-drag-region>
           <div className="brand" data-tauri-drag-region>
@@ -204,7 +251,7 @@ export default function App() {
           <button className="icon-btn" title="Settings" onClick={() => setView(view === "main" ? "settings" : "main")}>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" /></svg>
           </button>
-          <button className="icon-btn" title="Hide (Ctrl+Space)" onClick={() => invoke("hide_window")}>
+          <button className="icon-btn" title="Collapse to the notch (Esc)" onClick={collapseNow}>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
               <path d="M6 12h12" />
             </svg>
@@ -272,28 +319,34 @@ export default function App() {
         )}
         </>)}
       </div>
+      )}
     </div>
   );
 }
 
 function RunCard({ run, busy, confirm }: { run: Run; busy: boolean; confirm: { reason: string; text: string } | null }) {
   const failed = run.phase === "error" || run.phase === "unmatched";
+  // Steps stay hidden until you ask for them; confirmations and errors always show.
+  const [showSteps, setShowSteps] = useState(DEMO === "plan" || DEMO === "instant");
+  const last = run.steps.slice(0, run.shown).at(-1);
   return (
     <div className="card">
       <div className="card-head">
         <strong className="card-title">{run.title}</strong>
         <span className="mono dim">{clock(run.elapsed)}</span>
+        <button className="link" onClick={() => setShowSteps((v) => !v)}>{showSteps ? "Hide steps" : `Steps (${run.shown})`}</button>
         <button className="stop" disabled={!busy} onClick={() => invoke("cancel_run")}><i />Stop</button>
       </div>
+      {!showSteps && last && !confirm && !failed && <div className="summary">{last.text}</div>}
       <ol className="steps">
-        {run.steps.slice(0, run.shown).map((s, i) => (
+        {showSteps && run.steps.slice(0, run.shown).map((s, i) => (
           <li key={i} className={`done ${s.status ?? ""}`}>
             <span className={`mark ${s.status === "blocked" ? "bang" : ""}`}>{s.status === "blocked" ? "!" : <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3.2" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12.5l4.5 4.5L19 7" /></svg>}</span>
             <span className="label">{s.text}</span>
             <span className="mono dim">{fmt(s.ms)}</span>
           </li>
         ))}
-        {run.phase === "running" && !confirm && (
+        {showSteps && run.phase === "running" && !confirm && (
           <li className="active"><span className="mark ring" /><span className="label strong">Working</span></li>
         )}
         {confirm && (

@@ -78,7 +78,9 @@ fn listen(app: &AppHandle) -> Result<String, String> {
     }
     let run = || -> windows::core::Result<(SpeechRecognitionResultStatus, String)> {
         let rec = SpeechRecognizer::new()?;
+        eprintln!("VOICE stage: recognizer created");
         let compiled: SpeechRecognitionCompilationResult = rec.CompileConstraintsAsync()?.get()?;
+        eprintln!("VOICE stage: constraints compiled, status {}", compiled.Status()?.0);
         if compiled.Status()? != windows::Media::SpeechRecognition::SpeechRecognitionResultStatus::Success {
             return Ok((compiled.Status()?, String::new()));
         }
@@ -100,12 +102,16 @@ fn listen(app: &AppHandle) -> Result<String, String> {
             },
         ))?;
         LAST_PARTIAL.lock().unwrap().clear();
+        eprintln!("VOICE stage: listening");
         let op = rec.RecognizeAsync()?;
         *CURRENT.lock().unwrap() = Some(op.clone());
         let res: windows::core::Result<SpeechRecognitionResult> = op.get();
         *CURRENT.lock().unwrap() = None;
         match res {
-            Ok(r) => Ok((r.Status()?, r.Text()?.to_string())),
+            Ok(r) => {
+                eprintln!("VOICE stage: result status {} text {:?}", r.Status()?.0, r.Text()?.to_string());
+                Ok((r.Status()?, r.Text()?.to_string()))
+            }
             // Cancelled by `stop`: keep what was heard so far.
             Err(_) => Ok((SpeechRecognitionResultStatus::UserCanceled, LAST_PARTIAL.lock().unwrap().clone())),
         }
@@ -121,7 +127,21 @@ fn listen(app: &AppHandle) -> Result<String, String> {
         Ok((SpeechRecognitionResultStatus::TopicLanguageNotSupported | SpeechRecognitionResultStatus::GrammarLanguageMismatch, _)) => {
             Err("Your Windows speech language is not supported. Add it in Settings > Time & language > Speech.".into())
         }
-        Ok((other, _)) => Err(format!("Speech recognition stopped ({other:?}).")),
+        Ok((SpeechRecognitionResultStatus::PauseLimitExceeded, _)) => Ok(LAST_PARTIAL.lock().unwrap().clone()),
+        Ok((SpeechRecognitionResultStatus::AudioQualityFailure, _)) => {
+            Err("I could not hear you clearly. Try again a little closer to the microphone.".into())
+        }
+        Ok((SpeechRecognitionResultStatus::Unknown, _)) => Err(
+            "Windows could not start listening. Check that a microphone is set as the default input device in Settings > System > Sound, then try again.".into(),
+        ),
+        Ok((SpeechRecognitionResultStatus::MicrophoneUnavailable, _)) => {
+            Err("The microphone is unavailable. Allow microphone access for desktop apps in Windows privacy settings and make sure no other app is using it.".into())
+        }
+        Ok((SpeechRecognitionResultStatus::NetworkFailure, _)) => {
+            Err("Speech recognition needs an internet connection (Online speech recognition) and could not reach it.".into())
+        }
+        Ok((SpeechRecognitionResultStatus::TimeoutExceeded, _)) => Err("I did not hear anything. Try again.".into()),
+        Ok((other, _)) => Err(format!("Speech recognition stopped (code {}).", other.0)),
         Err(e) => {
             *CURRENT.lock().unwrap() = None;
             Err(friendly(&e))

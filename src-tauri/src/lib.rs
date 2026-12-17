@@ -9,7 +9,7 @@ mod voice;
 
 use instant::{Memory, SharedMemory};
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::{sync::Mutex, thread::sleep, time::{Duration, Instant}};
 use tauri::{
     menu::{Menu, MenuItem},
@@ -19,6 +19,11 @@ use tauri::{
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 static HAD_FOCUS: AtomicBool = AtomicBool::new(false);
+/// True while the full panel is showing; false while it is the small pill.
+static EXPANDED: AtomicBool = AtomicBool::new(false);
+/// The window that had focus before the panel took it, so focus can go back.
+static PREV_FG: AtomicIsize = AtomicIsize::new(0);
+static SHOWN_AT_MS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize)]
 struct Step {
@@ -35,27 +40,85 @@ struct RunResult {
     error: Option<String>,
 }
 
+/// Pin the window to the top-centre of the main display, like a notch.
 fn place(win: &WebviewWindow) {
     if let (Ok(Some(mon)), Ok(size)) = (win.primary_monitor(), win.outer_size()) {
-        let s = mon.scale_factor();
-        let margin = (12.0 * s) as i32;
-        let taskbar = (52.0 * s) as i32;
-        let x = mon.position().x + mon.size().width as i32 - size.width as i32 - margin;
-        let y = mon.position().y + mon.size().height as i32 - size.height as i32 - taskbar - margin;
-        let _ = win.set_position(PhysicalPosition::new(x, y));
+        let x = mon.position().x + (mon.size().width as i32 - size.width as i32) / 2;
+        let _ = win.set_position(PhysicalPosition::new(x, mon.position().y));
     }
 }
 
-fn toggle(app: &AppHandle) {
-    let Some(win) = app.get_webview_window("main") else { return };
-    if win.is_visible().unwrap_or(false) && win.is_focused().unwrap_or(false) {
-        let _ = win.hide();
-    } else {
-        place(&win);
-        let _ = win.show();
-        let _ = win.set_focus();
-        let _ = app.emit("focus-input", ());
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn remember_prev_focus() {
+    let h = input::foreground_hwnd();
+    if h != 0 && !input::is_own_window(h) {
+        PREV_FG.store(h, Ordering::Relaxed);
     }
+}
+
+fn restore_prev_focus() {
+    let h = PREV_FG.load(Ordering::Relaxed);
+    if h != 0 {
+        input::focus_hwnd(h);
+    }
+}
+
+/// Drop the full panel down from the pill, with keyboard focus.
+pub(crate) fn expand(app: &AppHandle) {
+    remember_prev_focus();
+    SHOWN_AT_MS.store(now_ms(), Ordering::Relaxed);
+    let _ = app.emit("expand", ());
+}
+
+/// Shrink back to the pill and hand focus back to the app you were using.
+pub(crate) fn collapse(app: &AppHandle) {
+    EXPANDED.store(false, Ordering::Relaxed);
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_focusable(false);
+    }
+    let _ = app.emit("collapse", ());
+    restore_prev_focus();
+}
+
+fn toggle(app: &AppHandle) {
+    if EXPANDED.load(Ordering::Relaxed) {
+        collapse(app);
+    } else {
+        expand(app);
+    }
+}
+
+/// The page tells us its size. The window follows it, stays pinned to the top
+/// centre, and can take focus only while expanded.
+#[tauri::command]
+fn set_layout(app: AppHandle, expanded: bool, width: f64, height: f64) {
+    let Some(w) = app.get_webview_window("main") else { return };
+    if expanded {
+        remember_prev_focus();
+        let _ = w.set_focusable(true);
+    }
+    EXPANDED.store(expanded, Ordering::Relaxed);
+    let _ = w.set_size(tauri::LogicalSize::new(width.max(60.0), height.max(30.0)));
+    place(&w);
+    if expanded {
+        SHOWN_AT_MS.store(now_ms(), Ordering::Relaxed);
+        let _ = w.set_focus();
+    } else {
+        let _ = w.set_focusable(false);
+    }
+}
+
+/// The page asked to collapse (the minus button, Esc).
+#[tauri::command]
+fn collapse_window(app: AppHandle) {
+    EXPANDED.store(false, Ordering::Relaxed);
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_focusable(false);
+    }
+    restore_prev_focus();
 }
 
 /// Parse and run one phrase. `mode` is "dry-run", "background" or "drive".
@@ -67,14 +130,11 @@ async fn run_text(
     mode: String,
 ) -> Result<RunResult, String> {
     let dry = mode == "dry-run";
-    let win = app.get_webview_window("main");
 
-    // Hand focus back to the app the user was in before the popover took it.
+    // Shrink to the pill and hand focus back to the app you were using.
     if !dry {
-        if let Some(w) = &win {
-            let _ = w.hide();
-        }
-        sleep(Duration::from_millis(180));
+        collapse(&app);
+        sleep(Duration::from_millis(250));
     }
     // A dry run assumes a browser so every shortcut can be shown.
     let fg = if dry { Some("chrome.exe".to_string()) } else { input::foreground_app() };
@@ -101,21 +161,7 @@ async fn run_text(
         }
     };
 
-    if !dry {
-        if let Some(w) = &win {
-            let _ = w.show();
-        }
-    }
     Ok(result)
-}
-
-/// Resize to the content height and keep the popover anchored above the taskbar.
-#[tauri::command]
-fn fit_window(app: AppHandle, height: f64) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.set_size(tauri::LogicalSize::new(392.0, height));
-        place(&w);
-    }
 }
 
 /// Stream a plan from the model and run it line by line. Progress arrives as
@@ -224,18 +270,12 @@ fn stop_listening() {
     voice::stop();
 }
 
-#[tauri::command]
-fn hide_window(app: AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.hide();
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let shortcut = Shortcut::new(Some(Modifiers::CONTROL), Code::Space);
     let talk = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| expand(app)))
         .manage(Mutex::new(Memory::default()) as SharedMemory)
         .manage(plan::Runtime::default())
         .plugin(
@@ -245,11 +285,7 @@ pub fn run() {
                         return;
                     }
                     if sc == &talk {
-                        // Push-to-talk: show the popover (without taking focus from your app) and listen.
-                        if let Some(w) = app.get_webview_window("main") {
-                            place(&w);
-                            let _ = w.show();
-                        }
+                        // Push-to-talk: the pill shows what you say; no window takes focus.
                         voice::start(app);
                     } else {
                         toggle(app);
@@ -257,7 +293,7 @@ pub fn run() {
                 })
                 .build(),
         )
-        .invoke_handler(tauri::generate_handler![open_privacy_settings, start_listening, stop_listening, run_text, plan_text, cancel_run, answer_confirm, get_settings, save_settings, hide_window, fit_window])
+        .invoke_handler(tauri::generate_handler![open_privacy_settings, start_listening, stop_listening, run_text, plan_text, cancel_run, answer_confirm, get_settings, save_settings, set_layout, collapse_window])
         .setup(move |app| {
             let _ = app.global_shortcut().register(talk);
             if app.global_shortcut().register(shortcut).is_err() {
@@ -300,20 +336,30 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            // Start as the small pill at the top of the screen, never taking focus.
             if let Some(w) = app.get_webview_window("main") {
+                let _ = w.set_focusable(false);
                 place(&w);
                 let _ = w.show();
-                let _ = w.set_focus();
             }
             Ok(())
         })
         .on_window_event(|window, ev| match ev {
             WindowEvent::Focused(true) => HAD_FOCUS.store(true, Ordering::Relaxed),
-            // Hide like a popover, but only once the window has really had focus.
+            // Clicking elsewhere collapses the panel to the pill (only after it has really had
+            // focus, and not in the first moments after it opened).
             WindowEvent::Focused(false)
-                if HAD_FOCUS.swap(false, Ordering::Relaxed) && std::env::var_os("OPENDIVE_PIN").is_none() => {
-                let _ = window.hide();
+                if HAD_FOCUS.swap(false, Ordering::Relaxed)
+                    && EXPANDED.load(Ordering::Relaxed)
+                    && std::env::var_os("OPENDIVE_PIN").is_none()
+                    && now_ms().saturating_sub(SHOWN_AT_MS.load(Ordering::Relaxed)) > 800 =>
+            {
+                EXPANDED.store(false, Ordering::Relaxed);
+                let _ = window.set_focusable(false);
+                let _ = window.emit("collapse", ());
             }
+            // Alt+F4 never closes the notch; use the tray menu to quit.
+            WindowEvent::CloseRequested { api, .. } => api.prevent_close(),
             _ => {}
         })
         .run(tauri::generate_context!())

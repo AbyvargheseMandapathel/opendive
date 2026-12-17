@@ -170,3 +170,39 @@ pub fn esc_down() -> bool {
 pub fn esc_down() -> bool {
     false
 }
+
+/// The foreground window handle, as a plain number (0 = none).
+#[cfg(windows)]
+pub fn foreground_hwnd() -> isize {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+/// True when the window belongs to this process.
+#[cfg(windows)]
+pub fn is_own_window(h: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(HWND(h as *mut core::ffi::c_void), Some(&mut pid));
+        pid == std::process::id()
+    }
+}
+
+/// Give keyboard focus back to a window.
+#[cfg(windows)]
+pub fn focus_hwnd(h: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+    unsafe {
+        let _ = SetForegroundWindow(HWND(h as *mut core::ffi::c_void));
+    }
+}
+
+#[cfg(not(windows))]
+pub fn foreground_hwnd() -> isize { 0 }
+#[cfg(not(windows))]
+pub fn is_own_window(_h: isize) -> bool { false }
+#[cfg(not(windows))]
+pub fn focus_hwnd(_h: isize) {}
