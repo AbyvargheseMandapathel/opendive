@@ -31,6 +31,8 @@ pub enum Action {
     Wait(u64),
     /// Move the pointer to a screen pixel and optionally click (planner only).
     At { x: i32, y: i32, click: Option<(ClickButton, bool)> },
+    /// Hold the left button down and move through these screen points (drawing, selecting, sliders).
+    Drag(Vec<(i32, i32)>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

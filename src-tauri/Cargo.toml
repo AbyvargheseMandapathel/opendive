@@ -1,6 +1,6 @@
 [package]
 name = "opendive"
-version = "0.1.2"
+version = "0.1.4"
 edition = "2021"
 description = "Open-source Windows desktop agent that sees your screen, clicks, types and scrolls for you."
 license = "MIT"

@@ -67,6 +67,32 @@ pub fn execute(action: &Action) -> Result<(), String> {
             Ok(())
         }
         Action::Type(text) => e.text(text).map_err(|e| e.to_string()),
+        Action::Drag(points) => {
+            let Some(&(x0, y0)) = points.first() else { return Ok(()) };
+            e.move_mouse(x0, y0, Coordinate::Abs).map_err(|e| e.to_string())?;
+            sleep(Duration::from_millis(60));
+            e.button(Button::Left, Direction::Press).map_err(|e| e.to_string())?;
+            sleep(Duration::from_millis(40));
+            let mut res = Ok(());
+            let mut prev = (x0, y0);
+            'path: for &(x, y) in &points[1..] {
+                // small steps so the app sees a smooth stroke
+                let dist = (((x - prev.0).pow(2) + (y - prev.1).pow(2)) as f64).sqrt();
+                let steps = ((dist / 10.0).ceil() as i32).max(1);
+                for i in 1..=steps {
+                    let nx = prev.0 + (x - prev.0) * i / steps;
+                    let ny = prev.1 + (y - prev.1) * i / steps;
+                    if let Err(err) = e.move_mouse(nx, ny, Coordinate::Abs) {
+                        res = Err(err.to_string());
+                        break 'path;
+                    }
+                    sleep(Duration::from_millis(6));
+                }
+                prev = (x, y);
+            }
+            let _ = e.button(Button::Left, Direction::Release);
+            res
+        }
         Action::At { x, y, click } => {
             e.move_mouse(*x, *y, Coordinate::Abs).map_err(|e| e.to_string())?;
             if let Some((button, double)) = click {

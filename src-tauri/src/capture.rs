@@ -28,6 +28,11 @@ impl Frame {
     }
 }
 
+#[cfg(test)]
+pub fn test_frame() -> Frame {
+    Frame { jpeg_b64: String::new(), w: 100, h: 100, screen_w: 200, screen_h: 200, origin_x: 0, origin_y: 0 }
+}
+
 pub fn grab() -> Result<Frame, String> {
     let monitors = Monitor::all().map_err(|e| format!("screen capture failed: {e}"))?;
     let mon = monitors

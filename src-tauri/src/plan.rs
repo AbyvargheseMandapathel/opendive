@@ -21,7 +21,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
-const MAX_ROUNDS: usize = 6;
+const MAX_ROUNDS: usize = 4;
 
 const BASE_PROMPT: &str = "You control a Windows PC by writing commands, one per line, and nothing else: no prose, no numbering, no code fences.\n\
 Commands:\n\
@@ -32,6 +32,7 @@ scroll up|down [N]\n\
 wait <ms>              (at most 3000, to let an app open)\n\
 say <short sentence>   (if the task cannot be done; then stop)\n\
 done                   (the task is complete)\n\
+Do exactly what the user asked and nothing more. Never open, play, click or change anything they did not ask for.\n\
 At most 10 lines per reply.";
 
 const BLIND_EXTRA: &str = "\nclick | double click | right click   (at the current pointer)\n\
@@ -39,6 +40,9 @@ You cannot see the screen. Prefer keyboard shortcuts. To open an app: open <name
 To search the web in a browser: press ctrl+l, type \"query\", press enter.";
 
 const VISION_EXTRA: &str = "\nclick <x> <y> | double click <x> <y> | right click <x> <y> | move <x> <y>   (pixels in the screenshot, origin top-left; aim for the centre of the target)\n\
+drag <x1> <y1> <x2> <y2> [<x3> <y3> ...]   (hold the left button and move through the points: drawing, selecting, sliders)\n\
+circle <x> <y> <radius>   (draw a circle outline with the left button held, in screenshot pixels)\n\
+To draw, first pick the pencil or brush tool and a visible colour with clicks, then use drag and circle on the canvas. Draw with several commands (a circle, then lines for hands and ticks), and keep every point inside the canvas.\n\
 look                   (end your reply with this when you need to see the result before going on; a fresh screenshot is sent)\n\
 You are given a screenshot of the screen. Prefer keyboard shortcuts when they are reliable, and click when you must. \
 Never click something you cannot see. Reply `done` as soon as the screenshot shows the task is complete.";
@@ -73,6 +77,10 @@ static TYPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^type\s+(.+)$"
 static SAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^say\s+(.+)$").unwrap());
 static POINT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(double\s+click|right\s+click|click|move)\s+(?:at\s+)?\(?(-?\d{1,5})\s*[, ]\s*(-?\d{1,5})\)?$").unwrap());
+
+static DRAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:drag|draw)\s+(?:from\s+)?(-?\d[\d\s,.()\->to]*)$").unwrap());
+static CIRCLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^circle\s+\(?(-?\d{1,5})\s*[, ]\s*(-?\d{1,5})\)?\s+(?:r\s*=?\s*)?(\d{1,5})$").unwrap());
 
 enum Line {
     Act(instant::Matched),
@@ -111,6 +119,26 @@ fn parse_line(raw: &str, fg: Option<&str>, frame: Option<&Frame>, memory: &Share
     if let Some(c) = WAIT.captures(t) {
         let ms: u64 = c[1].parse().unwrap_or(0);
         return Line::Act(instant::Matched { heard: t.into(), label: format!("Waited {ms} ms"), action: Action::Wait(ms) });
+    }
+    if let (Some(c), Some(f)) = (CIRCLE.captures(t), frame) {
+        let (cx, cy, r): (f64, f64, f64) = (c[1].parse().unwrap_or(0.0), c[2].parse().unwrap_or(0.0), c[3].parse().unwrap_or(0.0));
+        if r >= 2.0 {
+            let pts: Vec<(i32, i32)> = (0..=48)
+                .map(|i| {
+                    let a = i as f64 / 48.0 * std::f64::consts::TAU;
+                    f.to_screen((cx + r * a.cos()).round() as i32, (cy + r * a.sin()).round() as i32)
+                })
+                .collect();
+            return Line::Act(instant::Matched { heard: t.into(), label: format!("Drew a circle at {}, {}", &c[1], &c[2]), action: Action::Drag(pts) });
+        }
+    }
+    if let (Some(c), Some(f)) = (DRAG.captures(t), frame) {
+        let nums: Vec<i32> = c[1].split(|ch: char| !(ch.is_ascii_digit() || ch == '-')).filter(|x| !x.is_empty() && *x != "-").filter_map(|x| x.parse().ok()).collect();
+        if nums.len() >= 4 && nums.len() % 2 == 0 && nums.len() <= 240 {
+            let pts: Vec<(i32, i32)> = nums.chunks(2).map(|p| f.to_screen(p[0], p[1])).collect();
+            let label = if pts.len() == 2 { format!("Dragged {}, {} to {}, {}", nums[0], nums[1], nums[2], nums[3]) } else { format!("Drew a stroke through {} points", pts.len()) };
+            return Line::Act(instant::Matched { heard: t.into(), label, action: Action::Drag(pts) });
+        }
     }
     if let (Some(c), Some(f)) = (POINT.captures(t), frame) {
         let (x, y) = f.to_screen(c[2].parse().unwrap_or(0), c[3].parse().unwrap_or(0));
@@ -460,7 +488,7 @@ pub fn run(app: &AppHandle, text: &str, mode: &str) {
         }
         if !r.history.is_empty() {
             prompt.push_str(&format!("\nAlready done (in order): {}.", r.history.join("; ")));
-            prompt.push_str("\nThe screenshot shows the screen now. Continue, or reply `done` if the task is complete.");
+            prompt.push_str("\nThe screenshot shows the screen now. Check it against the task. If the requested result is already visible (for example the video is playing, the page is open, the text is typed), reply `done` and nothing else. Only continue if a step the user asked for is still missing. Never start another video, tab or item on your own; if unsure, reply `done`.");
         }
         let blocks = user_blocks(&prompt, frame.as_ref());
 
@@ -519,6 +547,20 @@ mod tests {
 
     fn p(s: &str) -> Line {
         parse_line(s, Some("chrome.exe"), None, &Mutex::new(Memory::default()))
+    }
+
+    #[test]
+    fn drawing_commands() {
+        let f = crate::capture::test_frame();
+        let m = Mutex::new(Memory::default());
+        match parse_line("drag 10 10 50 50", None, Some(&f), &m) {
+            Line::Act(a) => assert_eq!(a.action, Action::Drag(vec![(20, 20), (100, 100)])),
+            _ => panic!("drag"),
+        }
+        match parse_line("circle 50 50 20", None, Some(&f), &m) {
+            Line::Act(a) => assert!(matches!(a.action, Action::Drag(ref v) if v.len() == 49 && v[0] == v[48])),
+            _ => panic!("circle"),
+        }
     }
 
     #[test]
