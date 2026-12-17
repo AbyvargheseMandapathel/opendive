@@ -37,7 +37,7 @@ pub fn start(app: &AppHandle) {
     std::thread::spawn(move || {
         emit(&app, VoiceEvent::Listening);
         let engine = crate::settings::load(&app).voice_engine;
-        let mut out = if engine == "local" { crate::localvoice::listen(&app) } else { listen(&app) };
+        let mut out = if engine == "local" && crate::localvoice::installed(&app) { crate::localvoice::listen(&app) } else { listen(&app) };
         // If the Windows recognizer fails and the offline model is installed, use that instead.
         if engine != "local" && out.is_err() && crate::localvoice::installed(&app) {
             out = crate::localvoice::listen(&app);

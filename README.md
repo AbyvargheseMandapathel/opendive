@@ -27,35 +27,29 @@ OpenDive lives in your system tray. Press **Ctrl+Space**, type or say a request,
 - **Anything else goes to a planner** (Claude). It writes one command per line, and each line runs the moment it is complete, so actions start while the model is still writing.
 - **It can see your screen.** With screen access on, it takes a screenshot, clicks what it sees, looks again and checks the result.
 - **A small fast model double-checks.** After each step it can ask "is the task done?" and stop early instead of planning another round.
-- **Push-to-talk voice** with live text as you speak (Windows built-in speech recognition).
+- **Push-to-talk voice** with live text as you speak. Use the Windows built-in recognizer, or an **offline Whisper model** (tiny, base or small) that runs on your PC.
 - **Safe by default.** Every command goes through a safety gate, risky ones ask first, and **Esc** stops everything.
 
 ## Screenshots
 
 <table>
   <tr>
-    <td align="center"><img src="docs/images/home-dark.png" width="280"><br><sub><b>Command bar</b><br>Ctrl+Space from anywhere</sub></td>
+    <td align="center"><img src="docs/images/home-dark.png" width="280"><br><sub><b>Command bar</b><br>Drops down from the notch</sub></td>
     <td align="center"><img src="docs/images/instant-dark.png" width="280"><br><sub><b>Instant command</b><br>Runs locally, no model</sub></td>
     <td align="center"><img src="docs/images/plan-dark.png" width="280"><br><sub><b>Planner with vision</b><br>Looks, acts, then checks</sub></td>
   </tr>
   <tr>
     <td align="center"><img src="docs/images/listening-dark.png" width="280"><br><sub><b>Voice</b><br>Live text while you talk</sub></td>
     <td align="center"><img src="docs/images/confirm-dark.png" width="280"><br><sub><b>Confirm risky steps</b><br>Alt+F4, Ctrl+W and more</sub></td>
-    <td align="center"><img src="docs/images/settings-dark.png" width="280"><br><sub><b>Settings</b><br>Backend, screen, fast check</sub></td>
+    <td align="center"><img src="docs/images/settings-dark.png" width="280"><br><sub><b>Settings</b><br>Backend, screen, voice, fast check</sub></td>
   </tr>
 </table>
 
-<details>
-<summary><b>Light theme</b> (follows your Windows setting)</summary>
-<br>
-<table>
-  <tr>
-    <td><img src="docs/images/home-light.png" width="280"></td>
-    <td><img src="docs/images/plan-light.png" width="280"></td>
-    <td><img src="docs/images/settings-light.png" width="280"></td>
-  </tr>
-</table>
-</details>
+### The notch
+
+OpenDive lives at the top of your screen as a small pill, like a notch. It shows what is happening (listening, the current step, done, error) and never takes keyboard focus while collapsed. Click it, press **Ctrl+Space**, or use the tray icon to drop the panel down. Drag the pill or the panel header to move it. Steps stay hidden until you open **Steps**.
+
+<p align="center"><img src="docs/images/pill-states.png" width="420" alt="The collapsed pill: idle, listening, working, done"></p>
 
 The mark changes with state: idle, listening, working, waiting, paused, error and done.
 

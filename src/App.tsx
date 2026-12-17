@@ -6,7 +6,8 @@ import { Mark, STATE_WORD, type BuddyState } from "./components/Mark";
 
 type Mode = "dry-run" | "background" | "drive";
 interface Step { text: string; ms: number; status?: string }
-interface Cfg { backend: "cli" | "api"; cli_model: string; api_model: string; vision: boolean; decision: "off" | "api" | "local"; decision_model: string; local_url: string; voice_engine: "windows" | "local"; voice_model: boolean; cli_found: string | null; has_api_key: boolean }
+const VOICE_MODELS = [{ id: "tiny.en", label: "Tiny", mb: 75 }, { id: "base.en", label: "Base", mb: 148 }, { id: "small.en", label: "Small", mb: 466 }];
+interface Cfg { backend: "cli" | "api"; cli_model: string; api_model: string; vision: boolean; decision: "off" | "api" | "local"; decision_model: string; local_url: string; voice_engine: "windows" | "local"; voice_model: string; voice_models_installed: string[]; cli_found: string | null; has_api_key: boolean }
 type VoiceEvent =
   | { kind: "listening" }
   | { kind: "partial"; text: string }
@@ -36,7 +37,7 @@ const DEMO = typeof location !== "undefined" ? new URLSearchParams(location.sear
 const DEMO_CFG: Cfg = {
   backend: "cli", cli_model: "haiku", api_model: "claude-haiku-5-5", vision: true, decision: "api",
   decision_model: "claude-haiku-5-5", local_url: "http://127.0.0.1:11434/v1",
-  cli_found: "C:\\Users\\you\\.vscode\\extensions\\claude-code\\claude.exe", has_api_key: true, voice_engine: "windows", voice_model: false,
+  cli_found: "C:\\Users\\you\\.vscode\\extensions\\claude-code\\claude.exe", has_api_key: true, voice_engine: "windows", voice_model: "base.en", voice_models_installed: [],
 };
 const mk = (title: string, phase: Run["phase"], steps: Step[], note?: string, elapsed = 0): Run => ({ id: 1, title, phase, steps, shown: 999, note, elapsed });
 const DEMO_RUNS: Record<string, Run> = {
@@ -404,12 +405,15 @@ function SettingsPanel({ cfg, onSaved }: { cfg: Cfg; onSaved: (c: Cfg) => void }
   const [decisionModel, setDecisionModel] = useState(cfg.decision_model);
   const [localUrl, setLocalUrl] = useState(cfg.local_url);
   const [voiceEngine, setVoiceEngine] = useState(cfg.voice_engine);
-  const [modelReady, setModelReady] = useState(cfg.voice_model);
+  const [voiceModel, setVoiceModel] = useState(cfg.voice_model);
+  const [have, setHave] = useState<string[]>(cfg.voice_models_installed);
+  const voiceModelRef = useRef(voiceModel);
+  voiceModelRef.current = voiceModel;
   const [dl, setDl] = useState<{ stage: string; pct: number; error?: string | null } | null>(null);
   useEffect(() => {
     const un = listen<{ stage: string; pct: number; error: string | null }>("voice-model", ({ payload }) => {
       setDl(payload);
-      if (payload.stage === "ready") { setModelReady(true); setVoiceEngine("local"); }
+      if (payload.stage === "ready") { setHave((h) => (h.includes(voiceModelRef.current) ? h : [...h, voiceModelRef.current])); setVoiceEngine("local"); }
     });
     return () => void un.then((f) => f());
   }, []);
@@ -417,7 +421,7 @@ function SettingsPanel({ cfg, onSaved }: { cfg: Cfg; onSaved: (c: Cfg) => void }
   const [err, setErr] = useState("");
   const save = async () => {
     try {
-      onSaved(await invoke<Cfg>("save_settings", { backend, cliModel, apiModel, vision, decision, decisionModel, localUrl, voiceEngine, apiKey: key ? key : null }));
+      onSaved(await invoke<Cfg>("save_settings", { backend, cliModel, apiModel, vision, decision, decisionModel, localUrl, voiceEngine, voiceModel, apiKey: key ? key : null }));
     } catch (e) { setErr(String(e)); }
   };
   return (
@@ -448,16 +452,28 @@ function SettingsPanel({ cfg, onSaved }: { cfg: Cfg; onSaved: (c: Cfg) => void }
       <h6 className="sub">Voice</h6>
       <div className="segments">
         <button className={voiceEngine === "windows" ? "on" : ""} onClick={() => setVoiceEngine("windows")}>Windows</button>
-        <button className={voiceEngine === "local" ? "on" : ""} disabled={!modelReady} onClick={() => setVoiceEngine("local")}>Offline (Whisper)</button>
+        <button className={voiceEngine === "local" ? "on" : ""} onClick={() => setVoiceEngine("local")}>Offline (Whisper)</button>
       </div>
-      {modelReady ? (
-        <p className="hint ok">Offline model installed. Speech is transcribed on this PC, nothing is uploaded.</p>
-      ) : dl && dl.stage !== "failed" && dl.stage !== "ready" ? (
-        <p className="hint">Downloading {dl.stage === "engine" ? "speech engine" : "speech model"}… {dl.pct}%</p>
+      {voiceEngine === "windows" ? (
+        <p className="hint">Uses the built-in Windows recognizer. It needs Online speech recognition turned on in Windows settings.</p>
       ) : (
         <>
-          <p className="hint">{dl?.error ? `Download failed: ${dl.error}` : "Works without internet or Windows speech settings. One-time download of about 150 MB."}</p>
-          <button className="btn" onClick={() => invoke("download_voice_model")}>Download offline voice model</button>
+          <p className="blurb">Model. Bigger is more accurate and slower.</p>
+          <div className="segments">
+            {VOICE_MODELS.map((m) => (
+              <button key={m.id} className={voiceModel === m.id ? "on" : ""} onClick={() => { setVoiceModel(m.id); setDl(null); }}>{m.label} {m.mb} MB{have.includes(m.id) ? " \u2713" : ""}</button>
+            ))}
+          </div>
+          {have.includes(voiceModel) ? (
+            <p className="hint ok">Installed. Speech is transcribed on this PC, nothing is uploaded.</p>
+          ) : dl && dl.stage !== "failed" && dl.stage !== "ready" ? (
+            <p className="hint">Downloading {dl.stage === "engine" ? "speech engine" : "speech model"}\u2026 {dl.pct}%</p>
+          ) : (
+            <>
+              <p className="hint">{dl?.error ? `Download failed: ${dl.error}` : "Not downloaded yet. Works without internet once installed."}</p>
+              <button className="btn" onClick={() => invoke("download_voice_model", { name: voiceModel })}>Download {voiceModel}</button>
+            </>
+          )}
         </>
       )}
       <h6 className="sub">Fast check model</h6>

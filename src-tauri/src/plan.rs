@@ -25,7 +25,7 @@ const MAX_ROUNDS: usize = 6;
 
 const BASE_PROMPT: &str = "You control a Windows PC by writing commands, one per line, and nothing else: no prose, no numbering, no code fences.\n\
 Commands:\n\
-open <app name>        (a Start-menu app name such as notepad, chrome, calculator; never a path)\n\
+open <app name>        (a Start-menu app name such as notepad, calculator or brave; use exactly the app the user named and never substitute another browser; never a path)\n\
 press <chord>          (e.g. press ctrl+l, press enter, press win, press alt+tab; use ctrl, never cmd)\n\
 type \"<text>\"          (literal text on one line, in double quotes)\n\
 scroll up|down [N]\n\

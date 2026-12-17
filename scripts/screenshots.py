@@ -28,7 +28,7 @@ def shoot(url, path, w, h, scheme):
 
 
 def trim(im):
-    return im.crop(im.split()[3].point(lambda a: 255 if a > 8 else 0).getbbox())
+    return im.crop(im.split()[3].point(lambda a: 255 if a > 70 else 0).getbbox())
 
 
 def backdrop(w, h, dark):
@@ -41,33 +41,52 @@ def backdrop(w, h, dark):
     return bg.convert("RGBA")
 
 
+def hang(card, w, h, pad=56):
+    """Place a panel flush against the top edge of a backdrop, like the notch on a screen."""
+    bg = backdrop(w, h, True)
+    bg.alpha_composite(card, ((w - card.width) // 2, 0))
+    return bg
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
+    for f in os.listdir(OUT):
+        if f.endswith("-light.png"):
+            os.remove(os.path.join(OUT, f))  # the notch is always dark
     tmp = tempfile.mkdtemp()
     cards = {}
     for name, demo in SHOTS.items():
-        for scheme in ("dark", "light"):
-            raw = os.path.join(tmp, f"{name}-{scheme}.png")
-            shoot(f"{BASE}?demo={demo}", raw, 392, 760, scheme)
-            card = trim(Image.open(raw).convert("RGBA"))
-            cards[(name, scheme)] = card
-            pad = 56
-            bg = backdrop(card.width + pad * 2, card.height + pad * 2, scheme == "dark")
-            bg.alpha_composite(card, (pad, pad))
-            bg.convert("RGB").save(os.path.join(OUT, f"{name}-{scheme}.png"))
+        raw = os.path.join(tmp, f"{name}.png")
+        shoot(f"{BASE}?demo={demo}", raw, 392, 900, "dark")
+        card = trim(Image.open(raw).convert("RGBA"))
+        cards[name] = card
+        hang(card, card.width + 160, card.height + 56).convert("RGB").save(os.path.join(OUT, f"{name}-dark.png"))
+    # The collapsed pill in each state.
+    pills = []
+    for demo in ("pillidle", "pilllisten", "pillwork", "pilldone"):
+        raw = os.path.join(tmp, f"{demo}.png")
+        shoot(f"{BASE}?demo={demo}", raw, 460, 120, "dark")
+        pills.append(trim(Image.open(raw).convert("RGBA")))
+    W, H = max(p.width for p in pills) + 160, sum(p.height + 36 for p in pills) + 20
+    strip = backdrop(W, H, True)
+    y = 0
+    for p in pills:
+        strip.alpha_composite(p, ((W - p.width) // 2, y))
+        y += p.height + 36
+    strip.convert("RGB").save(os.path.join(OUT, "pill-states.png"))
     # The mark in each state.
     raw = os.path.join(tmp, "states.png")
     shoot(f"{BASE}?demo=states", raw, 800, 130, "dark")
     trim(Image.open(raw).convert("RGBA")).convert("RGB").save(os.path.join(OUT, "states-dark.png"))
-    # Hero: three dark cards on one background.
-    row = [cards[("home", "dark")], cards[("plan", "dark")], cards[("settings", "dark")]]
+    # Hero: three panels hanging from one top edge.
+    row = [cards["home"], cards["plan"], cards["settings"]]
     gap, pad = 64, 72
     W = sum(c.width for c in row) + gap * 2 + pad * 2
-    H = max(c.height for c in row) + pad * 2
+    H = max(c.height for c in row) + 72
     hero = backdrop(W, H, True)
     x = pad
     for c in row:
-        hero.alpha_composite(c, (x, (H - c.height) // 2))
+        hero.alpha_composite(c, (x, 0))
         x += c.width + gap
     hero.convert("RGB").resize((W // 2, H // 2), Image.LANCZOS).save(os.path.join(OUT, "hero.png"))
     print("wrote", len(os.listdir(OUT)), "images to", os.path.abspath(OUT))

@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
-const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin";
+/// Offered models: (id, label, approximate size in MB).
+pub const MODELS: [(&str, &str, u32); 3] = [("tiny.en", "Tiny", 75), ("base.en", "Base", 148), ("small.en", "Small", 466)];
 const ENGINE_URL: &str = "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip";
-const MODEL_MIN_BYTES: u64 = 100_000_000;
+const MODEL_MIN_BYTES: u64 = 60_000_000;
 
 pub static STOP: AtomicBool = AtomicBool::new(false);
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
@@ -35,8 +36,26 @@ fn dir(app: &AppHandle) -> Option<PathBuf> {
     Some(d)
 }
 
+fn chosen(app: &AppHandle) -> String {
+    let want = crate::settings::load(app).voice_model;
+    if MODELS.iter().any(|m| m.0 == want) { want } else { "base.en".into() }
+}
+
+fn model_path_for(app: &AppHandle, name: &str) -> Option<PathBuf> {
+    Some(dir(app)?.join(format!("ggml-{name}.bin")))
+}
+
 fn model_path(app: &AppHandle) -> Option<PathBuf> {
-    Some(dir(app)?.join("ggml-base.en.bin"))
+    model_path_for(app, &chosen(app))
+}
+
+pub fn model_installed(app: &AppHandle, name: &str) -> bool {
+    model_path_for(app, name).and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.len() > MODEL_MIN_BYTES)
+}
+
+/// The ids of the models already on disk.
+pub fn installed_models(app: &AppHandle) -> Vec<String> {
+    MODELS.iter().filter(|m| model_installed(app, m.0)).map(|m| m.0.to_string()).collect()
 }
 
 fn find_exe(root: &Path) -> Option<PathBuf> {
@@ -58,8 +77,7 @@ fn exe_path(app: &AppHandle) -> Option<PathBuf> {
 }
 
 pub fn installed(app: &AppHandle) -> bool {
-    let model_ok = model_path(app).and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.len() > MODEL_MIN_BYTES);
-    model_ok && exe_path(app).is_some()
+    model_installed(app, &chosen(app)) && exe_path(app).is_some()
 }
 
 fn fetch(app: &AppHandle, url: &str, dest: &Path, stage: &str) -> Result<(), String> {
@@ -87,7 +105,7 @@ fn fetch(app: &AppHandle, url: &str, dest: &Path, stage: &str) -> Result<(), Str
     std::fs::rename(&part, dest).map_err(|e| e.to_string())
 }
 
-fn install(app: &AppHandle) -> Result<(), String> {
+fn install(app: &AppHandle, name: &str) -> Result<(), String> {
     let root = dir(app).ok_or("no app data folder")?;
     if exe_path(app).is_none() {
         let zip_path = root.join("engine.zip");
@@ -114,22 +132,27 @@ fn install(app: &AppHandle) -> Result<(), String> {
             return Err("the speech engine download did not contain whisper-cli.exe".into());
         }
     }
-    let model = model_path(app).ok_or("no app data folder")?;
-    if !std::fs::metadata(&model).is_ok_and(|m| m.len() > MODEL_MIN_BYTES) {
-        fetch(app, MODEL_URL, &model, "model")?;
+    let model = model_path_for(app, name).ok_or("no app data folder")?;
+    if !model_installed(app, name) {
+        let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{name}.bin");
+        fetch(app, &url, &model, "model")?;
     }
     Ok(())
 }
 
 /// Download the engine and model in the background. Progress arrives as `voice-model`.
-pub fn download(app: &AppHandle) {
+pub fn download(app: &AppHandle, name: &str) {
+    if !MODELS.iter().any(|m| m.0 == name) {
+        return;
+    }
+    let name = name.to_string();
     if DOWNLOADING.swap(true, Ordering::SeqCst) {
         return;
     }
     let app = app.clone();
     std::thread::spawn(move || {
         emit(&app, "engine", 0, None);
-        match install(&app) {
+        match install(&app, &name) {
             Ok(()) => emit(&app, "ready", 100, None),
             Err(e) => emit(&app, "failed", 0, Some(e)),
         }
@@ -168,15 +191,26 @@ fn record() -> Result<(Vec<f32>, u32), String> {
     let data: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
     let heard = Arc::new(AtomicBool::new(false));
     let last_loud = Arc::new(AtomicU64::new(0));
+    let peak = Arc::new(AtomicU64::new(0)); // loudest chunk so far, in millionths
+    let floor = Arc::new(AtomicU64::new(u64::MAX)); // quietest chunk in the first moments = room noise
     let t0 = Instant::now();
 
     let feed = {
-        let (data, heard, last_loud) = (data.clone(), heard.clone(), last_loud.clone());
+        let (data, heard, last_loud, peak, floor) = (data.clone(), heard.clone(), last_loud.clone(), peak.clone(), floor.clone());
         move |mono: Vec<f32>| {
             let rms = (mono.iter().map(|x| x * x).sum::<f32>() / mono.len().max(1) as f32).sqrt();
-            if rms > 0.012 {
-                heard.store(true, Ordering::Relaxed);
-                last_loud.store(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+            let micro = (rms * 1_000_000.0) as u64;
+            peak.fetch_max(micro, Ordering::Relaxed);
+            let ms = t0.elapsed().as_millis() as u64;
+            if ms < 400 {
+                floor.fetch_min(micro, Ordering::Relaxed);
+            } else {
+                // speech = clearly above the room noise, but never below a small absolute level
+                let f = floor.load(Ordering::Relaxed) as f32 / 1_000_000.0;
+                if rms > (f * 3.0).max(0.006) {
+                    heard.store(true, Ordering::Relaxed);
+                    last_loud.store(ms, Ordering::Relaxed);
+                }
             }
             data.lock().unwrap().extend(mono);
         }
@@ -210,10 +244,12 @@ fn record() -> Result<(Vec<f32>, u32), String> {
     }
     drop(stream);
     let out = data.lock().unwrap().clone();
-    log(&format!("recorded {} samples at {rate} Hz, speech detected: {}", out.len(), heard.load(Ordering::Relaxed)));
-    if !heard.load(Ordering::Relaxed) {
-        return Ok((Vec::new(), rate));
+    let peak = peak.load(Ordering::Relaxed) as f32 / 1_000_000.0;
+    log(&format!("recorded {} samples at {rate} Hz, speech detected: {}, peak level {peak:.4}", out.len(), heard.load(Ordering::Relaxed)));
+    if !heard.load(Ordering::Relaxed) && peak < 0.003 {
+        return Err("The microphone is picking up no sound. Check that it is not muted and that the right input is selected in Settings > System > Sound > Input.".into());
     }
+    // Even if the level check missed it, let Whisper decide whether there was speech.
     Ok((out, rate))
 }
 

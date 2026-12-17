@@ -152,12 +152,53 @@ pub fn foreground_app() -> Option<String> {
 /// already passed the safety gate; no shell metacharacters can reach here.
 fn open_app(name: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+    // Prefer the Start-menu shortcut that matches what was asked for, so "brave" opens Brave
+    // even when the app is not registered under a short name.
+    let target = start_menu_shortcut(name).map(|p| p.display().to_string()).unwrap_or_else(|| name.to_string());
     std::process::Command::new("cmd")
-        .args(["/C", "start", "", name])
+        .args(["/C", "start", "", &target])
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// The best-matching Start-menu shortcut: exact name, then a name starting with it, then containing it.
+fn start_menu_shortcut(name: &str) -> Option<std::path::PathBuf> {
+    fn walk(dir: &std::path::Path, depth: u8, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if depth > 0 {
+                    walk(&p, depth - 1, out);
+                }
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+                out.push(p);
+            }
+        }
+    }
+    let want = name.trim().to_lowercase();
+    if want.is_empty() || want.contains(['\\', '/', ':']) {
+        return None;
+    }
+    let mut roots = Vec::new();
+    if let Some(d) = std::env::var_os("ProgramData") {
+        roots.push(std::path::PathBuf::from(d).join("Microsoft/Windows/Start Menu/Programs"));
+    }
+    if let Some(d) = std::env::var_os("APPDATA") {
+        roots.push(std::path::PathBuf::from(d).join("Microsoft/Windows/Start Menu/Programs"));
+    }
+    let mut all = Vec::new();
+    for r in &roots {
+        walk(r, 2, &mut all);
+    }
+    let stem = |p: &std::path::PathBuf| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let rank = |p: &std::path::PathBuf| {
+        let n = stem(p);
+        if n == want { 0 } else if n.starts_with(&want) { 1 } else if n.contains(&want) && !n.contains("uninstall") { 2 } else { 9 }
+    };
+    all.into_iter().filter(|p| rank(p) < 9).min_by_key(|p| (rank(p), stem(p).len()))
 }
 
 /// True while Esc is held down (the global kill-switch during a run).
@@ -206,3 +247,12 @@ pub fn foreground_hwnd() -> isize { 0 }
 pub fn is_own_window(_h: isize) -> bool { false }
 #[cfg(not(windows))]
 pub fn focus_hwnd(_h: isize) {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rejects_paths() {
+        assert!(super::start_menu_shortcut("C:\\evil.exe").is_none());
+        assert!(super::start_menu_shortcut("").is_none());
+    }
+}
