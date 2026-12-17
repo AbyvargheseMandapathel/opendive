@@ -67,31 +67,16 @@ pub fn execute(action: &Action) -> Result<(), String> {
             Ok(())
         }
         Action::Type(text) => e.text(text).map_err(|e| e.to_string()),
-        Action::Drag(points) => {
-            let Some(&(x0, y0)) = points.first() else { return Ok(()) };
-            e.move_mouse(x0, y0, Coordinate::Abs).map_err(|e| e.to_string())?;
-            sleep(Duration::from_millis(60));
-            e.button(Button::Left, Direction::Press).map_err(|e| e.to_string())?;
-            sleep(Duration::from_millis(40));
-            let mut res = Ok(());
-            let mut prev = (x0, y0);
-            'path: for &(x, y) in &points[1..] {
-                // small steps so the app sees a smooth stroke
-                let dist = (((x - prev.0).pow(2) + (y - prev.1).pow(2)) as f64).sqrt();
-                let steps = ((dist / 10.0).ceil() as i32).max(1);
-                for i in 1..=steps {
-                    let nx = prev.0 + (x - prev.0) * i / steps;
-                    let ny = prev.1 + (y - prev.1) * i / steps;
-                    if let Err(err) = e.move_mouse(nx, ny, Coordinate::Abs) {
-                        res = Err(err.to_string());
-                        break 'path;
-                    }
-                    sleep(Duration::from_millis(6));
+        Action::Drag(points) => drag_path(&mut e, points),
+        Action::Draw(strokes) => {
+            for st in strokes {
+                if esc_down() {
+                    return Err("stopped".into());
                 }
-                prev = (x, y);
+                drag_path(&mut e, st)?;
+                sleep(Duration::from_millis(25));
             }
-            let _ = e.button(Button::Left, Direction::Release);
-            res
+            Ok(())
         }
         Action::At { x, y, click } => {
             e.move_mouse(*x, *y, Coordinate::Abs).map_err(|e| e.to_string())?;
@@ -281,4 +266,31 @@ mod tests {
         assert!(super::start_menu_shortcut("C:\\evil.exe").is_none());
         assert!(super::start_menu_shortcut("").is_none());
     }
+}
+
+/// Hold the left button and move through the points in small steps, then let go.
+fn drag_path(e: &mut Enigo, points: &[(i32, i32)]) -> Result<(), String> {
+    let Some(&(x0, y0)) = points.first() else { return Ok(()) };
+    e.move_mouse(x0, y0, Coordinate::Abs).map_err(|e| e.to_string())?;
+    sleep(Duration::from_millis(40));
+    e.button(Button::Left, Direction::Press).map_err(|e| e.to_string())?;
+    sleep(Duration::from_millis(30));
+    let mut res = Ok(());
+    let mut prev = (x0, y0);
+    'path: for &(x, y) in &points[1..] {
+        let dist = (((x - prev.0).pow(2) + (y - prev.1).pow(2)) as f64).sqrt();
+        let steps = ((dist / 10.0).ceil() as i32).max(1);
+        for i in 1..=steps {
+            let nx = prev.0 + (x - prev.0) * i / steps;
+            let ny = prev.1 + (y - prev.1) * i / steps;
+            if let Err(err) = e.move_mouse(nx, ny, Coordinate::Abs) {
+                res = Err(err.to_string());
+                break 'path;
+            }
+            sleep(Duration::from_millis(5));
+        }
+        prev = (x, y);
+    }
+    let _ = e.button(Button::Left, Direction::Release);
+    res
 }

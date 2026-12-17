@@ -33,6 +33,8 @@ pub enum Action {
     At { x: i32, y: i32, click: Option<(ClickButton, bool)> },
     /// Hold the left button down and move through these screen points (drawing, selecting, sliders).
     Drag(Vec<(i32, i32)>),
+    /// Several strokes in a row, each with the button held (a whole drawing in one step).
+    Draw(Vec<Vec<(i32, i32)>>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

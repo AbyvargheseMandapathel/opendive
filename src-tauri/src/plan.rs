@@ -41,8 +41,9 @@ To search the web in a browser: press ctrl+l, type \"query\", press enter.";
 
 const VISION_EXTRA: &str = "\nclick <x> <y> | double click <x> <y> | right click <x> <y> | move <x> <y>   (pixels in the screenshot, origin top-left; aim for the centre of the target)\n\
 drag <x1> <y1> <x2> <y2> [<x3> <y3> ...]   (hold the left button and move through the points: drawing, selecting, sliders)\n\
+clock <x> <y> <radius> [<hour> <minute>]   (draws a complete analogue clock with outline, 12 ticks, numerals and both hands in one command; ALWAYS use it when asked to draw a clock; the time defaults to 10:10)\n\
 circle <x> <y> <radius>   (draw a circle outline with the left button held, in screenshot pixels)\n\
-To draw, first pick the pencil or brush tool and a visible colour with clicks, then use drag and circle on the canvas. Draw with several commands (a circle, then lines for hands and ticks), and keep every point inside the canvas.\n\
+To draw, first pick the pencil or brush tool and a visible colour with clicks, then use drag and circle on the canvas. For other drawings use several drag and circle commands, and keep every point inside the canvas.\n\
 look                   (end your reply with this when you need to see the result before going on; a fresh screenshot is sent)\n\
 You are given a screenshot of the screen. Prefer keyboard shortcuts when they are reliable, and click when you must. \
 Never click something you cannot see. Reply `done` as soon as the screenshot shows the task is complete.";
@@ -82,6 +83,58 @@ static DRAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:drag|draw)\
 static CIRCLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^circle\s+\(?(-?\d{1,5})\s*[, ]\s*(-?\d{1,5})\)?\s+(?:r\s*=?\s*)?(\d{1,5})$").unwrap());
 
+static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^clock\s+\(?(-?\d{1,5})\s*[, ]\s*(-?\d{1,5})\)?\s+(?:r\s*=?\s*)?(\d{2,5})(?:\s+(\d{1,2})\s*[: ]\s*(\d{1,2}))?$").unwrap()
+});
+
+/// Stroke font for digits in a 1 x 2 box (y grows downward), each digit a list of polylines.
+fn glyph(d: u8) -> &'static [&'static [(f64, f64)]] {
+    match d {
+        0 => &[&[(0., 0.), (1., 0.), (1., 2.), (0., 2.), (0., 0.)]],
+        1 => &[&[(0.5, 0.), (0.5, 2.)], &[(0.1, 0.5), (0.5, 0.)]],
+        2 => &[&[(0., 0.), (1., 0.), (1., 1.), (0., 1.), (0., 2.), (1., 2.)]],
+        3 => &[&[(0., 0.), (1., 0.), (1., 2.), (0., 2.)], &[(0.2, 1.), (1., 1.)]],
+        4 => &[&[(0., 0.), (0., 1.), (1., 1.)], &[(1., 0.), (1., 2.)]],
+        5 => &[&[(1., 0.), (0., 0.), (0., 1.), (1., 1.), (1., 2.), (0., 2.)]],
+        6 => &[&[(1., 0.), (0., 0.), (0., 2.), (1., 2.), (1., 1.), (0., 1.)]],
+        7 => &[&[(0., 0.), (1., 0.), (1., 2.)]],
+        8 => &[&[(0., 0.), (1., 0.), (1., 2.), (0., 2.), (0., 0.)], &[(0., 1.), (1., 1.)]],
+        _ => &[&[(1., 1.), (0., 1.), (0., 0.), (1., 0.), (1., 2.), (0., 2.)]],
+    }
+}
+
+/// A complete analogue clock as strokes, in screenshot pixels: outline, 12 ticks, numerals and hands.
+fn clock_strokes(cx: f64, cy: f64, r: f64, hour: u32, minute: u32) -> Vec<Vec<(f64, f64)>> {
+    let tau = std::f64::consts::TAU;
+    // angle 0 = 12 o'clock, clockwise
+    let at = |ang: f64, rad: f64| (cx + rad * (ang * tau).sin(), cy - rad * (ang * tau).cos());
+    let mut out: Vec<Vec<(f64, f64)>> = Vec::new();
+    out.push((0..=64).map(|i| at(i as f64 / 64.0, r)).collect());
+    for h in 1..=12 {
+        let a = h as f64 / 12.0;
+        out.push(vec![at(a, r * 0.90), at(a, r)]);
+        // numerals
+        let (px, py) = at(a, r * 0.74);
+        let digits: Vec<u8> = h.to_string().bytes().map(|b| b - b'0').collect();
+        let hgt = r * 0.13;
+        let wid = hgt * 0.5;
+        let gap = wid * 0.5;
+        let total = digits.len() as f64 * wid + (digits.len() as f64 - 1.0) * gap;
+        for (i, d) in digits.iter().enumerate() {
+            let x0 = px - total / 2.0 + i as f64 * (wid + gap);
+            let y0 = py - hgt / 2.0;
+            for stroke in glyph(*d) {
+                out.push(stroke.iter().map(|(gx, gy)| (x0 + gx * wid, y0 + gy * hgt / 2.0)).collect());
+            }
+        }
+    }
+    let m = minute as f64;
+    let h = (hour % 12) as f64 + m / 60.0;
+    out.push(vec![(cx, cy), at(h / 12.0, r * 0.50)]);
+    out.push(vec![(cx, cy), at(m / 60.0, r * 0.75)]);
+    out
+}
+
 enum Line {
     Act(instant::Matched),
     Say(String),
@@ -119,6 +172,20 @@ fn parse_line(raw: &str, fg: Option<&str>, frame: Option<&Frame>, memory: &Share
     if let Some(c) = WAIT.captures(t) {
         let ms: u64 = c[1].parse().unwrap_or(0);
         return Line::Act(instant::Matched { heard: t.into(), label: format!("Waited {ms} ms"), action: Action::Wait(ms) });
+    }
+    if let (Some(c), Some(f)) = (CLOCK.captures(t), frame) {
+        let (cx, cy, r): (f64, f64, f64) = (c[1].parse().unwrap_or(0.0), c[2].parse().unwrap_or(0.0), c[3].parse().unwrap_or(0.0));
+        let (hh, mm) = match (c.get(4), c.get(5)) {
+            (Some(h), Some(m)) => (h.as_str().parse().unwrap_or(10), m.as_str().parse().unwrap_or(10)),
+            _ => {
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                // local time without a timezone crate: use the Windows local offset via the std clock is not available, so default to a classic 10:10 when no time is given
+                let _ = secs;
+                (10, 10)
+            }
+        };
+        let strokes = clock_strokes(cx, cy, r, hh, mm).into_iter().map(|s| s.into_iter().map(|(x, y)| f.to_screen(x.round() as i32, y.round() as i32)).collect()).collect();
+        return Line::Act(instant::Matched { heard: t.into(), label: format!("Drew a clock showing {hh}:{mm:02}"), action: Action::Draw(strokes) });
     }
     if let (Some(c), Some(f)) = (CIRCLE.captures(t), frame) {
         let (cx, cy, r): (f64, f64, f64) = (c[1].parse().unwrap_or(0.0), c[2].parse().unwrap_or(0.0), c[3].parse().unwrap_or(0.0));
@@ -529,6 +596,24 @@ pub fn run(app: &AppHandle, text: &str, mode: &str) {
         sleep(Duration::from_millis(700)); // let the screen settle before looking again
     }
 
+    // Final check: the fast decision model looks at the finished screen and says whether the
+    // task really is done, so a wrong outcome is flagged instead of reported as success.
+    if s.vision && !dry && error.is_none() && s.decision != "off" && !r.history.is_empty() && !cancel.load(Ordering::Relaxed) {
+        sleep(Duration::from_millis(900));
+        r.hide();
+        sleep(Duration::from_millis(120));
+        let shot = capture::grab();
+        r.show();
+        if let Ok(f) = shot {
+            let t = Instant::now();
+            match decide::task_done(&s, text, &r.history, &f) {
+                Some(true) => r.step("ok", format!("Verified: the screen shows the task is done ({} ms)", t.elapsed().as_millis())),
+                Some(false) => r.step("blocked", "Could not confirm the task is complete. Please check the screen.".to_string()),
+                None => {}
+            }
+        }
+    }
+
     alive.store(false, Ordering::Relaxed);
     if cancel.load(Ordering::Relaxed) {
         emit(app, PlanEvent::Note { text: "Stopped.".into() });
@@ -560,6 +645,17 @@ mod tests {
         match parse_line("circle 50 50 20", None, Some(&f), &m) {
             Line::Act(a) => assert!(matches!(a.action, Action::Drag(ref v) if v.len() == 49 && v[0] == v[48])),
             _ => panic!("circle"),
+        }
+    }
+
+    #[test]
+    fn clock_command() {
+        let f = crate::capture::test_frame();
+        let m = Mutex::new(Memory::default());
+        match parse_line("clock 50 50 40 3 15", None, Some(&f), &m) {
+            // outline + 12 ticks + numerals + 2 hands
+            Line::Act(a) => assert!(matches!(a.action, Action::Draw(ref v) if v.len() > 30 && v[0].len() == 65)),
+            _ => panic!("clock"),
         }
     }
 
