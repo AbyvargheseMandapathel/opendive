@@ -181,3 +181,13 @@ section + section { margin-top: 12px; }
 /* a long step list scrolls inside the panel instead of running off the screen */
 .shell.notch .steps { max-height: 38vh; overflow-y: auto; }
 .shell.notch .history { max-height: 22vh; overflow-y: auto; }
+
+/* Real-notch look: solid black, flush to the top edge, with concave "ears" where it meets the screen */
+.shell.notch { --notch: #000; }
+.pill, .shell.notch .popover { position: relative; background: var(--notch); }
+.shell.notch .popover { border: 0; box-shadow: 0 14px 34px rgba(0, 0, 0, .55); }
+.pill::before, .pill::after, .shell.notch .popover::before, .shell.notch .popover::after {
+  content: ""; position: absolute; top: 0; width: 14px; height: 14px; pointer-events: none;
+}
+.pill::before, .shell.notch .popover::before { left: -14px; background: radial-gradient(circle at 0 100%, transparent 13.5px, var(--notch) 14px); }
+.pill::after, .shell.notch .popover::after { right: -14px; background: radial-gradient(circle at 100% 100%, transparent 13.5px, var(--notch) 14px); }

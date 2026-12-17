@@ -1,6 +1,7 @@
 mod capture;
 mod decide;
 mod input;
+mod localvoice;
 mod instant;
 mod plan;
 mod safety;
@@ -9,7 +10,7 @@ mod voice;
 
 use instant::{Memory, SharedMemory};
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
 use std::{sync::Mutex, thread::sleep, time::{Duration, Instant}};
 use tauri::{
     menu::{Menu, MenuItem},
@@ -18,6 +19,10 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
+const UNSET: i32 = i32::MIN;
+/// Where you dragged the notch (centre x, top y); UNSET = top centre of the main display.
+static CENTER_X: AtomicI32 = AtomicI32::new(UNSET);
+static TOP_Y: AtomicI32 = AtomicI32::new(0);
 static HAD_FOCUS: AtomicBool = AtomicBool::new(false);
 /// True while the full panel is showing; false while it is the small pill.
 static EXPANDED: AtomicBool = AtomicBool::new(false);
@@ -42,7 +47,12 @@ struct RunResult {
 
 /// Pin the window to the top-centre of the main display, like a notch.
 fn place(win: &WebviewWindow) {
-    if let (Ok(Some(mon)), Ok(size)) = (win.primary_monitor(), win.outer_size()) {
+    let Ok(size) = win.outer_size() else { return };
+    let cx = CENTER_X.load(Ordering::Relaxed);
+    if cx != UNSET {
+        // You dragged it somewhere: keep that spot, growing and shrinking around its centre.
+        let _ = win.set_position(PhysicalPosition::new(cx - size.width as i32 / 2, TOP_Y.load(Ordering::Relaxed)));
+    } else if let Ok(Some(mon)) = win.primary_monitor() {
         let x = mon.position().x + (mon.size().width as i32 - size.width as i32) / 2;
         let _ = win.set_position(PhysicalPosition::new(x, mon.position().y));
     }
@@ -161,6 +171,11 @@ async fn run_text(
         }
     };
 
+    // Open the panel again so the outcome can be read; it stays until you collapse it.
+    if !dry {
+        sleep(Duration::from_millis(150));
+        expand(&app);
+    }
     Ok(result)
 }
 
@@ -195,6 +210,8 @@ struct SettingsView {
     decision: String,
     decision_model: String,
     local_url: String,
+    voice_engine: String,
+    voice_model: bool,
     cli_found: Option<String>,
     has_api_key: bool,
 }
@@ -211,6 +228,8 @@ fn view(app: &AppHandle) -> SettingsView {
         decision: s.decision,
         decision_model: s.decision_model,
         local_url: s.local_url,
+        voice_engine: s.voice_engine,
+        voice_model: localvoice::installed(app),
     }
 }
 
@@ -220,7 +239,7 @@ fn get_settings(app: AppHandle) -> SettingsView {
 }
 
 #[tauri::command]
-fn save_settings(app: AppHandle, backend: String, cli_model: String, api_model: String, vision: bool, decision: String, decision_model: String, local_url: String, api_key: Option<String>) -> Result<SettingsView, String> {
+fn save_settings(app: AppHandle, backend: String, cli_model: String, api_model: String, vision: bool, decision: String, decision_model: String, local_url: String, voice_engine: String, api_key: Option<String>) -> Result<SettingsView, String> {
     let mut s = settings::load(&app);
     if backend == "cli" || backend == "api" {
         s.backend = backend;
@@ -240,6 +259,9 @@ fn save_settings(app: AppHandle, backend: String, cli_model: String, api_model: 
     }
     if !local_url.trim().is_empty() {
         s.local_url = local_url.trim().into();
+    }
+    if voice_engine == "windows" || voice_engine == "local" {
+        s.voice_engine = voice_engine;
     }
     settings::save(&app, &s)?;
     if let Some(k) = api_key {
@@ -266,6 +288,11 @@ fn start_listening(app: AppHandle) {
 }
 
 #[tauri::command]
+fn download_voice_model(app: AppHandle) {
+    localvoice::download(&app);
+}
+
+#[tauri::command]
 fn stop_listening() {
     voice::stop();
 }
@@ -276,7 +303,7 @@ pub fn run() {
     let talk = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
     let mut builder = tauri::Builder::default();
     // Test runs (OPENDIVE_*TEST) may run beside an installed copy.
-    if std::env::var_os("OPENDIVE_VOICETEST").is_none() && std::env::var_os("OPENDIVE_SELFTEST").is_none() {
+    if ["OPENDIVE_VOICETEST", "OPENDIVE_SELFTEST", "OPENDIVE_MODELTEST"].iter().all(|k| std::env::var_os(k).is_none()) {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| expand(app)));
     }
     builder
@@ -297,7 +324,7 @@ pub fn run() {
                 })
                 .build(),
         )
-        .invoke_handler(tauri::generate_handler![open_privacy_settings, start_listening, stop_listening, run_text, plan_text, cancel_run, answer_confirm, get_settings, save_settings, set_layout, collapse_window])
+        .invoke_handler(tauri::generate_handler![open_privacy_settings, start_listening, stop_listening, run_text, plan_text, cancel_run, answer_confirm, get_settings, save_settings, set_layout, collapse_window, download_voice_model])
         .setup(move |app| {
             let _ = app.global_shortcut().register(talk);
             if app.global_shortcut().register(shortcut).is_err() {
@@ -316,6 +343,10 @@ pub fn run() {
                 std::thread::spawn(move || plan::run(&h, &phrase, "dry-run"));
             }
 
+            if std::env::var_os("OPENDIVE_MODELTEST").is_some() {
+                app.listen("voice-model", |ev| eprintln!("MODEL {}", ev.payload()));
+                localvoice::download(app.handle());
+            }
             if std::env::var_os("OPENDIVE_VOICETEST").is_some() {
                 app.listen("voice", |ev| eprintln!("VOICE {}", ev.payload()));
                 voice::start(app.handle());
@@ -349,6 +380,12 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, ev| match ev {
+            WindowEvent::Moved(pos) => {
+                if let Ok(size) = window.outer_size() {
+                    CENTER_X.store(pos.x + size.width as i32 / 2, Ordering::Relaxed);
+                    TOP_Y.store(pos.y, Ordering::Relaxed);
+                }
+            }
             WindowEvent::Focused(true) => HAD_FOCUS.store(true, Ordering::Relaxed),
             // Clicking elsewhere collapses the panel to the pill (only after it has really had
             // focus, and not in the first moments after it opened).

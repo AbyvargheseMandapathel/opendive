@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Mark, STATE_WORD, type BuddyState } from "./components/Mark";
 
 type Mode = "dry-run" | "background" | "drive";
 interface Step { text: string; ms: number; status?: string }
-interface Cfg { backend: "cli" | "api"; cli_model: string; api_model: string; vision: boolean; decision: "off" | "api" | "local"; decision_model: string; local_url: string; cli_found: string | null; has_api_key: boolean }
+interface Cfg { backend: "cli" | "api"; cli_model: string; api_model: string; vision: boolean; decision: "off" | "api" | "local"; decision_model: string; local_url: string; voice_engine: "windows" | "local"; voice_model: boolean; cli_found: string | null; has_api_key: boolean }
 type VoiceEvent =
   | { kind: "listening" }
   | { kind: "partial"; text: string }
@@ -35,7 +36,7 @@ const DEMO = typeof location !== "undefined" ? new URLSearchParams(location.sear
 const DEMO_CFG: Cfg = {
   backend: "cli", cli_model: "haiku", api_model: "claude-haiku-5-5", vision: true, decision: "api",
   decision_model: "claude-haiku-5-5", local_url: "http://127.0.0.1:11434/v1",
-  cli_found: "C:\\Users\\you\\.vscode\\extensions\\claude-code\\claude.exe", has_api_key: true,
+  cli_found: "C:\\Users\\you\\.vscode\\extensions\\claude-code\\claude.exe", has_api_key: true, voice_engine: "windows", voice_model: false,
 };
 const mk = (title: string, phase: Run["phase"], steps: Step[], note?: string, elapsed = 0): Run => ({ id: 1, title, phase, steps, shown: 999, note, elapsed });
 const DEMO_RUNS: Record<string, Run> = {
@@ -111,6 +112,23 @@ export default function App() {
     return () => ro.disconnect();
   }, [expanded]);
 
+  // Drag the pill to move it; a plain click opens the panel.
+  const pillDown = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    const sx = e.clientX, sy = e.clientY;
+    let dragged = false;
+    const off = () => { window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", up); };
+    const move = (m: MouseEvent) => {
+      if (!dragged && Math.hypot(m.clientX - sx, m.clientY - sy) > 4) {
+        dragged = true; off();
+        void getCurrentWindow().startDragging();
+      }
+    };
+    const up = () => { off(); if (!dragged) setExpanded(true); };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
+
   const collapseNow = useCallback(() => {
     setExpanded(false);
     invoke("collapse_window").catch(() => {});
@@ -163,7 +181,10 @@ export default function App() {
       if (e.kind === "listening") { setListening(true); setText(""); }
       else if (e.kind === "partial") setText(e.text);
       else if (e.kind === "final") { setListening(false); setText(e.text); submitRef.current(e.text); }
-      else if (e.kind === "empty") { setListening(false); setText(""); }
+      else if (e.kind === "empty") {
+        setListening(false); setText("");
+        setRun({ id: nextId.current++, title: "Voice", phase: "error", steps: [], shown: 0, elapsed: 0, note: "I did not catch anything. Check that your microphone is the default input and not muted (Settings > System > Sound > Input), then try again." });
+      }
       else {
         setListening(false);
         setRun({ id: nextId.current++, title: "Voice", phase: "error", steps: [], shown: 0, elapsed: 0, note: e.message });
@@ -228,7 +249,7 @@ export default function App() {
   return (
     <div className="shell notch" ref={rootRef}>
       {!expanded ? (
-        <div className={`pill ${pillClass}`} role="button" title="Open OpenDive (Ctrl+Space)" onClick={() => setExpanded(true)}>
+        <div className={`pill ${pillClass}`} role="button" title="Click to open, drag to move" onMouseDown={pillDown}>
           <Mark state={buddy} size={18} />
           <span className="pill-text">{pillText}</span>
           {(working || listening) && <i className="pill-dots"><b /><b /><b /></i>}
@@ -382,11 +403,21 @@ function SettingsPanel({ cfg, onSaved }: { cfg: Cfg; onSaved: (c: Cfg) => void }
   const [decision, setDecision] = useState(cfg.decision);
   const [decisionModel, setDecisionModel] = useState(cfg.decision_model);
   const [localUrl, setLocalUrl] = useState(cfg.local_url);
+  const [voiceEngine, setVoiceEngine] = useState(cfg.voice_engine);
+  const [modelReady, setModelReady] = useState(cfg.voice_model);
+  const [dl, setDl] = useState<{ stage: string; pct: number; error?: string | null } | null>(null);
+  useEffect(() => {
+    const un = listen<{ stage: string; pct: number; error: string | null }>("voice-model", ({ payload }) => {
+      setDl(payload);
+      if (payload.stage === "ready") { setModelReady(true); setVoiceEngine("local"); }
+    });
+    return () => void un.then((f) => f());
+  }, []);
   const [key, setKey] = useState("");
   const [err, setErr] = useState("");
   const save = async () => {
     try {
-      onSaved(await invoke<Cfg>("save_settings", { backend, cliModel, apiModel, vision, decision, decisionModel, localUrl, apiKey: key ? key : null }));
+      onSaved(await invoke<Cfg>("save_settings", { backend, cliModel, apiModel, vision, decision, decisionModel, localUrl, voiceEngine, apiKey: key ? key : null }));
     } catch (e) { setErr(String(e)); }
   };
   return (
@@ -414,6 +445,21 @@ function SettingsPanel({ cfg, onSaved }: { cfg: Cfg; onSaved: (c: Cfg) => void }
         <span>Let the model see my screen</span>
       </label>
       <p className="hint">{vision ? "A screenshot of your main display is sent to the model provider on every step, so it can click what it sees. Turn this off to plan from your words only." : "Off: the model plans from your words only and cannot click on-screen buttons."}</p>
+      <h6 className="sub">Voice</h6>
+      <div className="segments">
+        <button className={voiceEngine === "windows" ? "on" : ""} onClick={() => setVoiceEngine("windows")}>Windows</button>
+        <button className={voiceEngine === "local" ? "on" : ""} disabled={!modelReady} onClick={() => setVoiceEngine("local")}>Offline (Whisper)</button>
+      </div>
+      {modelReady ? (
+        <p className="hint ok">Offline model installed. Speech is transcribed on this PC, nothing is uploaded.</p>
+      ) : dl && dl.stage !== "failed" && dl.stage !== "ready" ? (
+        <p className="hint">Downloading {dl.stage === "engine" ? "speech engine" : "speech model"}… {dl.pct}%</p>
+      ) : (
+        <>
+          <p className="hint">{dl?.error ? `Download failed: ${dl.error}` : "Works without internet or Windows speech settings. One-time download of about 150 MB."}</p>
+          <button className="btn" onClick={() => invoke("download_voice_model")}>Download offline voice model</button>
+        </>
+      )}
       <h6 className="sub">Fast check model</h6>
       <div className="segments">
         {(["off", "api", "local"] as const).map((d) => (

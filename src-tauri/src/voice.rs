@@ -36,7 +36,12 @@ pub fn start(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         emit(&app, VoiceEvent::Listening);
-        let mut out = listen(&app);
+        let engine = crate::settings::load(&app).voice_engine;
+        let mut out = if engine == "local" { crate::localvoice::listen(&app) } else { listen(&app) };
+        // If the Windows recognizer fails and the offline model is installed, use that instead.
+        if engine != "local" && out.is_err() && crate::localvoice::installed(&app) {
+            out = crate::localvoice::listen(&app);
+        }
         // Windows sometimes reports "Unknown" on the first try; a fresh recognizer usually works.
         if matches!(&out, Err(m) if m.starts_with("Windows could not start listening")) {
             std::thread::sleep(std::time::Duration::from_millis(400));
@@ -56,6 +61,7 @@ pub fn start(app: &AppHandle) {
 
 /// Finish early: whatever was heard so far becomes the result.
 pub fn stop() {
+    crate::localvoice::STOP.store(true, Ordering::SeqCst);
     #[cfg(windows)]
     if let Some(op) = CURRENT.lock().unwrap().as_ref() {
         let _ = op.Cancel();
@@ -117,7 +123,11 @@ fn listen(app: &AppHandle) -> Result<String, String> {
         *CURRENT.lock().unwrap() = None;
         match res {
             Ok(r) => {
-                eprintln!("VOICE stage: result status {} text {:?}", r.Status()?.0, r.Text()?.to_string());
+                {
+                    let line = format!("result status {} text {:?}", r.Status()?.0, r.Text()?.to_string());
+                    eprintln!("VOICE {line}");
+                    let _ = std::fs::write(std::env::temp_dir().join("opendive-voice.log"), line);
+                }
                 Ok((r.Status()?, r.Text()?.to_string()))
             }
             // Cancelled by `stop`: keep what was heard so far.
@@ -142,13 +152,6 @@ fn listen(app: &AppHandle) -> Result<String, String> {
         Ok((SpeechRecognitionResultStatus::Unknown, _)) => Err(
             "Windows could not start listening. Check that a microphone is set as the default input device in Settings > System > Sound, then try again.".into(),
         ),
-        Ok((SpeechRecognitionResultStatus::MicrophoneUnavailable, _)) => {
-            Err("The microphone is unavailable. Allow microphone access for desktop apps in Windows privacy settings and make sure no other app is using it.".into())
-        }
-        Ok((SpeechRecognitionResultStatus::NetworkFailure, _)) => {
-            Err("Speech recognition needs an internet connection (Online speech recognition) and could not reach it.".into())
-        }
-        Ok((SpeechRecognitionResultStatus::TimeoutExceeded, _)) => Err("I did not hear anything. Try again.".into()),
         Ok((other, _)) => Err(format!("Speech recognition stopped (code {}).", other.0)),
         Err(e) => {
             *CURRENT.lock().unwrap() = None;

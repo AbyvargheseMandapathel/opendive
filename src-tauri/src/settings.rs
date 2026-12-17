@@ -19,11 +19,13 @@ pub struct Settings {
     pub decision: String,
     pub decision_model: String,
     pub local_url: String,
+    /// "windows" (built-in recognizer) or "local" (offline Whisper).
+    pub voice_engine: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { backend: "cli".into(), cli_model: "haiku".into(), api_model: "claude-haiku-5-5".into(), cli_path: None, vision: true, decision: "api".into(), decision_model: "claude-haiku-5-5".into(), local_url: "http://127.0.0.1:11434/v1".into() }
+        Self { backend: "cli".into(), cli_model: "haiku".into(), api_model: "claude-haiku-5-5".into(), cli_path: None, vision: true, decision: "api".into(), decision_model: "claude-haiku-5-5".into(), local_url: "http://127.0.0.1:11434/v1".into(), voice_engine: "windows".into() }
     }
 }
 
