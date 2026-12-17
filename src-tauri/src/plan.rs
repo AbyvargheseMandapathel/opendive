@@ -508,9 +508,8 @@ pub fn run(app: &AppHandle, text: &str, mode: &str) {
         emit(app, PlanEvent::Error { message: e });
     }
     emit(app, PlanEvent::Done { ms: r.ms() });
-    if dry {
-        crate::expand(app); // a dry run is for reading: show the result
-    }
+    // Always open the panel at the end so the final result is there to read.
+    crate::expand(app);
 }
 
 #[cfg(test)]

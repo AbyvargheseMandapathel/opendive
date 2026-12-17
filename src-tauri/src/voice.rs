@@ -36,8 +36,16 @@ pub fn start(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         emit(&app, VoiceEvent::Listening);
-        let out = listen(&app);
+        let mut out = listen(&app);
+        // Windows sometimes reports "Unknown" on the first try; a fresh recognizer usually works.
+        if matches!(&out, Err(m) if m.starts_with("Windows could not start listening")) {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            out = listen(&app);
+        }
         BUSY.store(false, Ordering::SeqCst);
+        if out.is_err() {
+            crate::expand(&app); // show the error where it can be read
+        }
         emit(&app, match out {
             Ok(t) if t.trim().is_empty() => VoiceEvent::Empty,
             Ok(t) => VoiceEvent::Final { text: t.trim().to_string() },

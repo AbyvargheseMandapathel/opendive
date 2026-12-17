@@ -274,8 +274,12 @@ fn stop_listening() {
 pub fn run() {
     let shortcut = Shortcut::new(Some(Modifiers::CONTROL), Code::Space);
     let talk = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| expand(app)))
+    let mut builder = tauri::Builder::default();
+    // Test runs (OPENDIVE_*TEST) may run beside an installed copy.
+    if std::env::var_os("OPENDIVE_VOICETEST").is_none() && std::env::var_os("OPENDIVE_SELFTEST").is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| expand(app)));
+    }
+    builder
         .manage(Mutex::new(Memory::default()) as SharedMemory)
         .manage(plan::Runtime::default())
         .plugin(
