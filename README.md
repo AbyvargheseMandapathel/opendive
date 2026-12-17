@@ -246,3 +246,37 @@ Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md). To
 ## License
 
 [MIT](LICENSE).
+
+<!-- openbot-details -->
+## Detailed overview
+
+- **Main language:** Rust
+- **Key dependencies:** @tauri-apps/api, react, react-dom
+- **Last updated:** 2026-12-17
+- **License:** MIT License
+
+### Project structure
+
+- `.github/`
+- `.gitignore`
+- `CONTRIBUTING.md`
+- `LICENSE`
+- `SECURITY.md`
+- `app-icon.svg`
+- `docs/`
+- `index.html`
+- `package-lock.json`
+- `package.json`
+- `public/`
+- `scripts/`
+- `src-tauri/`
+- `src/`
+- `tsconfig.json`
+- `vite.config.ts`
+
+### Getting started
+
+```bash
+npm install
+npm run dev
+```
