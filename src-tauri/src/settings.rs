@@ -15,7 +15,8 @@ pub struct Settings {
     pub cli_path: Option<String>,
     /// Send screenshots to the model so it can click what it sees.
     pub vision: bool,
-    /// Fast yes/no model: "off", "api" (Anthropic) or "local" (OpenAI-compatible server).
+    /// Fast yes/no model: "auto" (Jev if a key is set, else Anthropic if a key is set, else the Claude CLI),
+    /// "jev", "api" (Anthropic), "cli", "local" (OpenAI-compatible server) or "off".
     pub decision: String,
     pub decision_model: String,
     pub local_url: String,
@@ -27,7 +28,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { backend: "cli".into(), cli_model: "haiku".into(), api_model: "claude-haiku-5-5".into(), cli_path: None, vision: true, decision: "api".into(), decision_model: "claude-haiku-5-5".into(), local_url: "http://127.0.0.1:11434/v1".into(), voice_engine: "local".into(), voice_model: "base.en".into() }
+        Self { backend: "cli".into(), cli_model: "haiku".into(), api_model: "claude-haiku-5-5".into(), cli_path: None, vision: true, decision: "auto".into(), decision_model: "claude-haiku-5-5".into(), local_url: "http://127.0.0.1:11434/v1".into(), voice_engine: "local".into(), voice_model: "base.en".into() }
     }
 }
 
@@ -61,6 +62,30 @@ pub fn api_key() -> Option<String> {
 
 pub fn set_api_key(key: &str) -> Result<(), String> {
     let e = entry()?;
+    if key.trim().is_empty() {
+        let _ = e.delete_credential();
+        Ok(())
+    } else {
+        e.set_password(key.trim()).map_err(|e| e.to_string())
+    }
+}
+
+fn jev_entry() -> Result<keyring::Entry, String> {
+    keyring::Entry::new("opendive-desktop", "typesafe-api-key").map_err(|e| e.to_string())
+}
+
+/// Key for the Jev decision model (TypeSafe AI).
+pub fn jev_key() -> Option<String> {
+    if let Ok(k) = std::env::var("TYPESAFE_API_KEY") {
+        if !k.is_empty() {
+            return Some(k);
+        }
+    }
+    jev_entry().ok()?.get_password().ok()
+}
+
+pub fn set_jev_key(key: &str) -> Result<(), String> {
+    let e = jev_entry()?;
     if key.trim().is_empty() {
         let _ = e.delete_credential();
         Ok(())

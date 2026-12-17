@@ -118,7 +118,7 @@ The model replies with one command per line:
 | **Claude CLI** (default) | Uses your existing Claude Code login. No key. | About 4–5 s to the first command (process start-up) |
 | **Anthropic API** | Paste a key. It is stored in Windows Credential Manager. | Fastest: no start-up cost |
 
-**Fast check model** (Settings): a small model answers "does the screenshot show the task is complete?". Choose **Anthropic** (Haiku, needs the API key), **Local** (any OpenAI-compatible server with a vision model, such as Ollama or LM Studio), or **Off**. It is advisory: if it fails or is unsure, the planner carries on.
+**Fast check model** (Settings): a small model answers "does the screenshot show the task is complete?". The default, **Auto**, uses [Jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev) (TypeSafe AI) if you saved a key, else Anthropic (Haiku) if you saved a key, else your **Claude CLI** login, so it works with no extra key. You can also pick one directly, use a **Local** OpenAI-compatible vision model (Ollama, LM Studio), or turn it **Off**. It runs after each step and once more at the end, and the run reports *Verified* or *Could not confirm the task is complete*. It is advisory: if it fails or is unsure, the planner carries on.
 
 ## Safety
 
@@ -138,7 +138,9 @@ Every command passes through `safety.rs` before it runs.
 | Instant commands | Nothing | Stays local |
 | Planner (text) | Your request and the foreground app name | Claude (CLI or API) |
 | Planner with **screen on** | Also a screenshot of your **main display**, every step | Claude |
+| Fast check (Jev) | A screenshot and your request | TypeSafe AI API |
 | Fast check (Anthropic) | A screenshot and your request | Anthropic API |
+| Fast check (CLI) | A screenshot and your request | Anthropic, via your Claude login |
 | Fast check (Local) | A screenshot and your request | Your own machine |
 | Voice | Your speech while you talk | Microsoft's online speech service (Windows built-in) |
 

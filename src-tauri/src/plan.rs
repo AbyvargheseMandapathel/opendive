@@ -235,7 +235,7 @@ fn parse_line(raw: &str, fg: Option<&str>, frame: Option<&Frame>, memory: &Share
 
 type Blocks = Vec<Value>;
 
-fn user_blocks(text: &str, frame: Option<&Frame>) -> Blocks {
+pub(crate) fn user_blocks(text: &str, frame: Option<&Frame>) -> Blocks {
     let mut b = Vec::new();
     if let Some(f) = frame {
         b.push(json!({ "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": f.jpeg_b64 } }));
@@ -246,7 +246,7 @@ fn user_blocks(text: &str, frame: Option<&Frame>) -> Blocks {
 
 /// Streams text deltas to `on_text`; returns when the model finishes or
 /// `on_text` returns false. Errors carry a plain-words message.
-fn stream_cli(s: &Settings, system: &str, blocks: Blocks, cancel: &Arc<AtomicBool>, on_text: &mut dyn FnMut(&str) -> bool) -> Result<(), String> {
+pub(crate) fn stream_cli(s: &Settings, system: &str, blocks: Blocks, cancel: &Arc<AtomicBool>, on_text: &mut dyn FnMut(&str) -> bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let path = settings::find_cli(s).ok_or("Claude CLI not found. Install Claude Code or set its path in Settings.")?;
     let mut child = Command::new(path)

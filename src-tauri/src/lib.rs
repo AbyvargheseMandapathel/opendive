@@ -220,6 +220,7 @@ struct SettingsView {
     voice_models_installed: Vec<String>,
     cli_found: Option<String>,
     has_api_key: bool,
+    has_jev_key: bool,
 }
 
 fn view(app: &AppHandle) -> SettingsView {
@@ -227,6 +228,7 @@ fn view(app: &AppHandle) -> SettingsView {
     SettingsView {
         cli_found: settings::find_cli(&s).map(|p| p.display().to_string()),
         has_api_key: settings::api_key().is_some(),
+        has_jev_key: settings::jev_key().is_some(),
         backend: s.backend,
         cli_model: s.cli_model,
         api_model: s.api_model,
@@ -246,7 +248,7 @@ fn get_settings(app: AppHandle) -> SettingsView {
 }
 
 #[tauri::command]
-fn save_settings(app: AppHandle, backend: String, cli_model: String, api_model: String, vision: bool, decision: String, decision_model: String, local_url: String, voice_engine: String, voice_model: String, api_key: Option<String>) -> Result<SettingsView, String> {
+fn save_settings(app: AppHandle, backend: String, cli_model: String, api_model: String, vision: bool, decision: String, decision_model: String, local_url: String, voice_engine: String, voice_model: String, api_key: Option<String>, jev_key: Option<String>) -> Result<SettingsView, String> {
     let mut s = settings::load(&app);
     if backend == "cli" || backend == "api" {
         s.backend = backend;
@@ -258,7 +260,7 @@ fn save_settings(app: AppHandle, backend: String, cli_model: String, api_model: 
         s.api_model = api_model.trim().into();
     }
     s.vision = vision;
-    if ["off", "api", "local"].contains(&decision.as_str()) {
+    if ["off", "auto", "jev", "api", "cli", "local"].contains(&decision.as_str()) {
         s.decision = decision;
     }
     if !decision_model.trim().is_empty() {
@@ -276,6 +278,9 @@ fn save_settings(app: AppHandle, backend: String, cli_model: String, api_model: 
     settings::save(&app, &s)?;
     if let Some(k) = api_key {
         settings::set_api_key(&k)?;
+    }
+    if let Some(k) = jev_key {
+        settings::set_jev_key(&k)?;
     }
     Ok(view(&app))
 }

@@ -69,16 +69,78 @@ fn ask_openai_compatible(base: &str, model: &str, q: &str, jpeg_b64: &str) -> Op
     parse_yes_no(v["choices"][0]["message"]["content"].as_str()?)
 }
 
+/// Jev (TypeSafe AI): a hosted "System One" model that answers typed questions with a probability.
+/// It accepts images, so the screenshot goes along as an asset.
+fn ask_jev(key: &str, task: &str, done: &[String], frame: &Frame) -> Option<bool> {
+    let steps = if done.is_empty() { "none".to_string() } else { done.join("; ") };
+    let asset = format!("shot-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let body = json!({
+        "model": "jev-latest",
+        "state": { "task": task, "actions_taken": steps, "screen": asset },
+        "assets": { asset.clone(): { "type": "image", "format": "jpg", "data_base64": frame.jpeg_b64 } },
+        "questions": { "done": {
+            "type": "noul",
+            "instructions": "Does the screenshot in `screen` clearly show that the task in `task` has been completed?",
+            "criteria": { "true": "The screen clearly shows the requested result", "false": "The requested result is not visible yet or something else is shown" }
+        }}
+    });
+    let v: Value = ureq::post("https://api.typesafe.ai/v1/systemone")
+        .set("Authorization", &format!("Bearer {key}"))
+        .set("TypeSafe-Danger-Zone-Images", "true")
+        .timeout(Duration::from_secs(15))
+        .send_json(body)
+        .ok()?
+        .into_json()
+        .ok()?;
+    parse_noul(v["answers"]["done"]["noul"].as_f64()?)
+}
+
+/// A probability becomes a verdict only when it is clear; the middle band means "unsure".
+fn parse_noul(p: f64) -> Option<bool> {
+    if p >= 0.6 {
+        Some(true)
+    } else if p <= 0.4 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The Claude CLI as the decision model: no API key needed, uses your Claude login.
+fn ask_cli(s: &Settings, q: &str, frame: &Frame) -> Option<bool> {
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let blocks = crate::plan::user_blocks(q, Some(frame));
+    let mut out = String::new();
+    crate::plan::stream_cli(s, SYSTEM, blocks, &cancel, &mut |chunk: &str| {
+        out.push_str(chunk);
+        true
+    })
+    .ok()?;
+    parse_yes_no(&out)
+}
+
 /// Ask whether the task looks complete. `None` means "unknown, keep planning".
+/// "auto" tries Jev (if a key is saved), then Anthropic (if a key is saved), then the Claude CLI.
 pub fn task_done(s: &Settings, task: &str, done: &[String], frame: &Frame) -> Option<bool> {
     let q = question(task, done);
+    let jev = || settings::jev_key().and_then(|k| ask_jev(&k, task, done, frame));
+    let api = || settings::api_key().and_then(|k| ask_anthropic("https://api.anthropic.com", &k, &s.decision_model, &q, &frame.jpeg_b64));
+    let cli = || ask_cli(s, &q, frame);
     match s.decision.as_str() {
-        "api" => {
-            let key = settings::api_key()?;
-            ask_anthropic("https://api.anthropic.com", &key, &s.decision_model, &q, &frame.jpeg_b64)
-        }
+        "off" => None,
         "local" => ask_openai_compatible(&s.local_url, &s.decision_model, &q, &frame.jpeg_b64),
-        _ => None,
+        "jev" => jev().or_else(cli),
+        "api" => api().or_else(cli),
+        "cli" => cli(),
+        _ => {
+            if settings::jev_key().is_some() {
+                jev().or_else(cli)
+            } else if settings::api_key().is_some() {
+                api().or_else(cli)
+            } else {
+                cli()
+            }
+        }
     }
 }
 
@@ -87,6 +149,13 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn noul_needs_a_clear_answer() {
+        assert_eq!(parse_noul(0.95), Some(true));
+        assert_eq!(parse_noul(0.05), Some(false));
+        assert_eq!(parse_noul(0.5), None);
+    }
 
     #[test]
     fn reads_yes_and_no() {

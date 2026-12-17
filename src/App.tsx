@@ -7,7 +7,7 @@ import { Mark, STATE_WORD, type BuddyState } from "./components/Mark";
 type Mode = "dry-run" | "background" | "drive";
 interface Step { text: string; ms: number; status?: string }
 const VOICE_MODELS = [{ id: "tiny.en", label: "Tiny", mb: 75 }, { id: "base.en", label: "Base", mb: 148 }, { id: "small.en", label: "Small", mb: 466 }];
-interface Cfg { backend: "cli" | "api"; cli_model: string; api_model: string; vision: boolean; decision: "off" | "api" | "local"; decision_model: string; local_url: string; voice_engine: "windows" | "local"; voice_model: string; voice_models_installed: string[]; cli_found: string | null; has_api_key: boolean }
+interface Cfg { backend: "cli" | "api"; cli_model: string; api_model: string; vision: boolean; decision: "off" | "auto" | "jev" | "api" | "cli" | "local"; decision_model: string; local_url: string; voice_engine: "windows" | "local"; voice_model: string; voice_models_installed: string[]; cli_found: string | null; has_api_key: boolean; has_jev_key: boolean }
 type VoiceEvent =
   | { kind: "listening" }
   | { kind: "partial"; text: string }
@@ -35,9 +35,9 @@ interface Run {
 // ?demo=<name> pre-fills the UI with sample data. Used to render README screenshots.
 const DEMO = typeof location !== "undefined" ? new URLSearchParams(location.search).get("demo") : null;
 const DEMO_CFG: Cfg = {
-  backend: "cli", cli_model: "haiku", api_model: "claude-haiku-5-5", vision: true, decision: "api",
+  backend: "cli", cli_model: "haiku", api_model: "claude-haiku-5-5", vision: true, decision: "auto",
   decision_model: "claude-haiku-5-5", local_url: "http://127.0.0.1:11434/v1",
-  cli_found: "C:\\Users\\you\\.vscode\\extensions\\claude-code\\claude.exe", has_api_key: true, voice_engine: "windows", voice_model: "base.en", voice_models_installed: [],
+  cli_found: "C:\\Users\\you\\.vscode\\extensions\\claude-code\\claude.exe", has_api_key: true, has_jev_key: false, voice_engine: "windows", voice_model: "base.en", voice_models_installed: [],
 };
 const mk = (title: string, phase: Run["phase"], steps: Step[], note?: string, elapsed = 0): Run => ({ id: 1, title, phase, steps, shown: 999, note, elapsed });
 const DEMO_RUNS: Record<string, Run> = {
@@ -418,10 +418,11 @@ function SettingsPanel({ cfg, onSaved }: { cfg: Cfg; onSaved: (c: Cfg) => void }
     return () => void un.then((f) => f());
   }, []);
   const [key, setKey] = useState("");
+  const [jevKey, setJevKey] = useState("");
   const [err, setErr] = useState("");
   const save = async () => {
     try {
-      onSaved(await invoke<Cfg>("save_settings", { backend, cliModel, apiModel, vision, decision, decisionModel, localUrl, voiceEngine, voiceModel, apiKey: key ? key : null }));
+      onSaved(await invoke<Cfg>("save_settings", { backend, cliModel, apiModel, vision, decision, decisionModel, localUrl, voiceEngine, voiceModel, apiKey: key ? key : null, jevKey: jevKey ? jevKey : null }));
     } catch (e) { setErr(String(e)); }
   };
   return (
@@ -478,12 +479,22 @@ function SettingsPanel({ cfg, onSaved }: { cfg: Cfg; onSaved: (c: Cfg) => void }
       )}
       <h6 className="sub">Fast check model</h6>
       <div className="segments">
-        {(["off", "api", "local"] as const).map((d) => (
-          <button key={d} className={decision === d ? "on" : ""} onClick={() => setDecision(d)}>{d === "off" ? "Off" : d === "api" ? "Anthropic" : "Local"}</button>
+        {([["auto", "Auto"], ["jev", "Jev"], ["api", "Anthropic"], ["cli", "CLI"], ["local", "Local"], ["off", "Off"]] as const).map(([d, label]) => (
+          <button key={d} className={decision === d ? "on" : ""} onClick={() => setDecision(d)}>{label}</button>
         ))}
       </div>
-      <p className="hint">{decision === "off" ? "Off: the planner decides when a task is finished." : decision === "api" ? "Haiku via your API key looks at the screen after each step and stops early when the task is done." : "A local vision model (Ollama, LM Studio) does the same check offline."}</p>
-      {decision !== "off" && (
+      <p className="hint">{{
+        auto: "Uses Jev if you saved a key, else Anthropic if you saved a key, else your Claude CLI login. After each step, and once more at the end, it looks at the screen and says whether the task is really done.",
+        jev: "Jev (TypeSafe AI) answers yes or no with a probability. A screenshot is sent to TypeSafe on each check. Falls back to the Claude CLI when unsure or unavailable.",
+        api: "Haiku via your Anthropic key. Falls back to the Claude CLI if the key is missing.",
+        cli: "Your Claude CLI login does the check. No key needed, about 5 s per check.",
+        local: "A local vision model (Ollama, LM Studio) does the check offline.",
+        off: "Off: the planner decides when a task is finished and nothing is verified.",
+      }[decision]}</p>
+      {(decision === "auto" || decision === "jev") && (
+        <label>Jev API key<input type="password" value={jevKey} placeholder={cfg.has_jev_key ? "Saved. Paste to replace." : "from console.typesafe.ai"} onChange={(e) => setJevKey(e.target.value)} /></label>
+      )}
+      {(decision === "api" || decision === "local") && (
         <label>Model<input value={decisionModel} onChange={(e) => setDecisionModel(e.target.value)} spellCheck={false} /></label>
       )}
       {decision === "local" && (
