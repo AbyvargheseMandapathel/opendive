@@ -9,6 +9,7 @@ use crate::input;
 use crate::instant::{self, Action, ClickButton, SharedMemory};
 use crate::safety::{self, Verdict, MAX_COMMANDS, MAX_REPEATS};
 use crate::settings::{self, Settings};
+use crate::uia;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -39,6 +40,8 @@ const BLIND_EXTRA: &str = "\nclick | double click | right click   (at the curren
 You cannot see the screen. Prefer keyboard shortcuts. To open an app: open <name>, then wait 1500. \
 To search the web in a browser: press ctrl+l, type \"query\", press enter.";
 
+const ELEMENT_EXTRA: &str = "\nclick #N | double click #N | right click #N | click \"name\"   (a control from the Controls list; ALWAYS prefer these over pixel coordinates, they are exact)";
+
 const VISION_EXTRA: &str = "\nclick <x> <y> | double click <x> <y> | right click <x> <y> | move <x> <y>   (pixels in the screenshot, origin top-left; aim for the centre of the target)\n\
 drag <x1> <y1> <x2> <y2> [<x3> <y3> ...]   (hold the left button and move through the points: drawing, selecting, sliders)\n\
 clock <x> <y> <radius> [<hour> <minute>]   (draws a complete analogue clock with outline, 12 ticks, numerals and both hands in one command; ALWAYS use it when asked to draw a clock; the time defaults to 10:10)\n\
@@ -49,7 +52,7 @@ You are given a screenshot of the screen. Prefer keyboard shortcuts when they ar
 Never click something you cannot see. Reply `done` as soon as the screenshot shows the task is complete.";
 
 fn system_prompt(vision: bool) -> String {
-    format!("{BASE_PROMPT}{}", if vision { VISION_EXTRA } else { BLIND_EXTRA })
+    format!("{BASE_PROMPT}{ELEMENT_EXTRA}{}", if vision { VISION_EXTRA } else { BLIND_EXTRA })
 }
 
 #[derive(Serialize, Clone)]
@@ -76,6 +79,9 @@ static OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^open\s+(.+)$")
 static WAIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^wait\s+(\d{1,5})(?:\s*ms)?$").unwrap());
 static TYPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^type\s+(.+)$").unwrap());
 static SAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^say\s+(.+)$").unwrap());
+/// A click on a listed control: `click #7` or `click "Save"`.
+static ELEMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)^(double\s+click|right\s+click|click|move)\s+(?:#(\d{1,3})|"([^"]{1,80})")$"#).unwrap());
 static POINT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(double\s+click|right\s+click|click|move)\s+(?:at\s+)?\(?(-?\d{1,5})\s*[, ]\s*(-?\d{1,5})\)?$").unwrap());
 
@@ -144,6 +150,11 @@ pub(crate) enum Line {
     Unknown(String),
 }
 
+/// True when a command aims at a listed control instead of at pixels.
+pub(crate) fn names_element(raw: &str) -> bool {
+    ELEMENT.is_match(raw.trim())
+}
+
 pub(crate) fn parse_line(raw: &str, fg: Option<&str>, frame: Option<&Frame>, memory: &SharedMemory) -> Line {
     let t = raw.trim().trim_start_matches(['-', '*', '>', '`']).trim().trim_end_matches('`').trim();
     if t.is_empty() {
@@ -206,6 +217,23 @@ pub(crate) fn parse_line(raw: &str, fg: Option<&str>, frame: Option<&Frame>, mem
             let label = if pts.len() == 2 { format!("Dragged {}, {} to {}, {}", nums[0], nums[1], nums[2], nums[3]) } else { format!("Drew a stroke through {} points", pts.len()) };
             return Line::Act(instant::Matched { heard: t.into(), label, action: Action::Drag(pts) });
         }
+    }
+    if let Some(c) = ELEMENT.captures(t) {
+        let found = uia::resolve(c.get(2).and_then(|m| m.as_str().parse().ok()), c.get(3).map(|m| m.as_str()));
+        let Some(el) = found else { return Line::Unknown(t.into()) };
+        uia::expect_at(el.x, el.y, &el.name);
+        let verb = c[1].to_lowercase();
+        let (click, label) = if verb.starts_with("double") {
+            (Some((ClickButton::Left, true)), "Double-clicked")
+        } else if verb.starts_with("right") {
+            (Some((ClickButton::Right, false)), "Right-clicked")
+        } else if verb == "click" {
+            (Some((ClickButton::Left, false)), "Clicked")
+        } else {
+            (None, "Moved the pointer to")
+        };
+        let what = if el.name.is_empty() { format!("the {}", el.role) } else { format!("\u{201c}{}\u{201d}", el.name) };
+        return Line::Act(instant::Matched { heard: t.into(), label: format!("{label} {what}"), action: Action::At { x: el.x, y: el.y, click } });
     }
     if let (Some(c), Some(f)) = (POINT.captures(t), frame) {
         let (x, y) = f.to_screen(c[2].parse().unwrap_or(0), c[3].parse().unwrap_or(0));
@@ -449,7 +477,17 @@ impl Run<'_> {
             return Flow::Stop;
         }
         self.last_action = Some((m.action.clone(), streak));
-        match safety::check(&m.action) {
+        // A click aimed at a named control must still find that control there.
+        if let Action::At { x, y, click: Some(_) } = &m.action {
+            if let Some(name) = uia::expectation(*x, *y).filter(|n| !n.is_empty()) {
+                if !self.dry && !uia::still_there(*x, *y, &name) {
+                    self.step("skipped", format!("Skipped {}: the screen changed, so \u{201c}{name}\u{201d} is no longer there", m.heard));
+                    self.wants_look = true; // read the controls again and re-plan
+                    return Flow::Stop;
+                }
+            }
+        }
+        match safety::check_with_target(&m.action) {
             Verdict::Block(why) => {
                 self.step("blocked", format!("Blocked {}: {why}", m.heard));
                 return Flow::Go;
@@ -577,6 +615,15 @@ pub fn run(app: &AppHandle, text: &str, mode: &str) {
         let mut prompt = format!("Foreground app: {}\nTask: {}", r.fg.as_deref().unwrap_or("unknown"), text.trim());
         if let Some(f) = &frame {
             prompt.push_str(&format!("\nScreenshot size: {}x{} pixels.", f.w, f.h));
+        }
+        if !dry {
+            let t = Instant::now();
+            if let Ok((_, items)) = uia::refresh() {
+                if !items.is_empty() {
+                    prompt.push_str(&format!("\nControls in the front window (use click #N or click \"name\"):\n{}", uia::prompt_list(&items)));
+                    r.step("ok", format!("Read {} controls ({} ms)", items.len(), t.elapsed().as_millis()));
+                }
+            }
         }
         if !r.history.is_empty() {
             prompt.push_str(&format!("\nAlready done (in order): {}.", r.history.join("; ")));

@@ -11,6 +11,7 @@ mod instant;
 mod plan;
 mod safety;
 mod settings;
+mod uia;
 mod voice;
 
 use instant::{Memory, SharedMemory};

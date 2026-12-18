@@ -25,6 +25,7 @@ OpenDive lives in your system tray. Press **Ctrl+Space**, type or say a request,
 
 - **Instant commands** like "scroll down", "next tab", "zoom in" or "press ctrl+t" run locally in about a millisecond. No model, no network, no key.
 - **Anything else goes to a planner** (Claude). It writes one command per line, and each line runs the moment it is complete, so actions start while the model is still writing.
+- **It reads your apps, not just pixels.** Through Windows UI Automation it lists the front window's buttons, fields and links by name, so the model says `click "Save"` instead of guessing coordinates. Clicks are exact, and the safety gate judges them by what they would press: a click on "Delete" or "Send" asks first, however it was aimed. Try `opendive elements`.
 - **It can see your screen.** With screen access on, it takes a screenshot, clicks what it sees, looks again and checks the result.
 - **A small fast model double-checks.** After each step it can ask "is the task done?" and stop early instead of planning another round.
 - **Push-to-talk voice** with live text as you speak. Use the Windows built-in recognizer, or an **offline Whisper model** (tiny, base or small) that runs on your PC.
@@ -37,6 +38,7 @@ OpenDive lives in your system tray. Press **Ctrl+Space**, type or say a request,
 | Tool | What it does |
 |---|---|
 | `desktop_observe` | Screenshot plus an `observation_id` |
+| `desktop_elements` | The front window's controls by name, with an `elements_id`. Then `click #7` or `click "Save"` in `desktop_act`: exact, no screenshot needed |
 | `desktop_act` | One command (`click 640 360`, `type hi`, `press ctrl+t`). Clicks must name the latest `observation_id`, so a click can never land on a picture the model did not see |
 | `session_status`, `session_stop`, `session_resume` | Stop everything at once and release held keys and buttons |
 

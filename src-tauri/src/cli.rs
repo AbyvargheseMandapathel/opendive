@@ -3,6 +3,7 @@
 //!   opendive mcp [--print-config]   MCP server on stdio for coding agents
 //!   opendive doctor [--json]        what works on this PC
 //!   opendive bench [--json]         how fast it is
+//!   opendive elements               list the controls of the front window (3 s delay)
 
 use crate::{doctor, mcp};
 use std::io::Write;
@@ -52,6 +53,18 @@ pub fn try_run() -> Option<i32> {
             let (text, ok) = doctor::doctor(flag("--json"));
             print(&mut c, text.trim_end());
             Some(if ok { 0 } else { 1 })
+        }
+        "elements" => {
+            // Switch to the app you want to inspect; the list is read after a short pause.
+            let mut c = attach_console();
+            print(&mut c, "Reading the front window in 3 seconds...");
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let t = std::time::Instant::now();
+            match crate::uia::refresh() {
+                Ok((_, items)) => print(&mut c, &format!("{}\n\n{} controls in {} ms", crate::uia::prompt_list(&items), items.len(), t.elapsed().as_millis())),
+                Err(e) => print(&mut c, &format!("failed: {e}")),
+            }
+            Some(0)
         }
         "bench" => {
             let mut c = attach_console();

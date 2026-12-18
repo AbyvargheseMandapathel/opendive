@@ -11,7 +11,7 @@
 //!   if a newer one exists.
 //! - `session_stop` and Esc halt everything and release held keys and buttons.
 
-use crate::{capture, guard, input, instant, plan, safety};
+use crate::{capture, guard, input, instant, plan, safety, uia};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::sync::Mutex;
@@ -31,13 +31,19 @@ fn tools() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
+            "name": "desktop_elements",
+            "description": "List the controls of the front window (buttons, text boxes, links, menu items) with a number and a name. Returns an elements_id. Prefer `click #N` or `click \"name\"` in desktop_act over pixel coordinates: it is exact and it needs no screenshot.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
             "name": "desktop_act",
             "description": "Run one command. Examples: `click 640 360`, `double click 100 80`, `drag 10 10 200 200`, `type hello`, `press ctrl+t`, `scroll down 5`, `open notepad`, `wait 500`. Pointer commands need observation_id from the latest desktop_observe. Risky steps (closing windows, deleting, destructive typed commands) are not run: ask the user to do them or to confirm in the OpenDive app.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string" },
-                    "observation_id": { "type": "integer", "description": "Required for click, move, drag and circle commands." }
+                    "observation_id": { "type": "integer", "description": "Required for click, move, drag and circle commands that use pixel coordinates." },
+                    "elements_id": { "type": "integer", "description": "Required for click #N or click \"name\"; from the latest desktop_elements." }
                 },
                 "required": ["command"]
             }
@@ -54,6 +60,13 @@ fn text(v: Value) -> Value {
 
 fn is_pointer(a: &instant::Action) -> bool {
     matches!(a, instant::Action::At { .. } | instant::Action::Drag(_) | instant::Action::Draw(_))
+}
+
+fn elements() -> Value {
+    match uia::refresh() {
+        Ok((id, items)) => text(json!({ "elements_id": id, "foreground_app": input::foreground_app(), "elements": items })),
+        Err(e) => json!({ "isError": true, "content": [{ "type": "text", "text": e }] }),
+    }
 }
 
 fn observe(sess: &Mutex<Session>) -> Value {
@@ -81,6 +94,11 @@ fn act(sess: &Mutex<Session>, memory: &instant::SharedMemory, args: &Value) -> V
     if s.stopped {
         return text(json!({ "status": "stopped", "detail": "The session is stopped. Call session_resume to continue." }));
     }
+    // Fence: a command naming a control must be aimed at the newest control list.
+    let by_element = plan::names_element(&command);
+    if by_element && args["elements_id"].as_u64() != Some(uia::latest_epoch()) {
+        return text(json!({ "status": "stale_elements", "detail": "Call desktop_elements and pass its elements_id.", "latest": uia::latest_epoch() }));
+    }
     // Fence: a pointer command must be aimed at the newest screenshot.
     let observation = args["observation_id"].as_u64();
     if let Some(id) = observation {
@@ -99,7 +117,7 @@ fn act(sess: &Mutex<Session>, memory: &instant::SharedMemory, args: &Value) -> V
         }
         _ => return text(json!({ "status": "ignored" })),
     };
-    if is_pointer(&m.action) && observation.is_none() {
+    if is_pointer(&m.action) && !by_element && observation.is_none() {
         return text(json!({ "status": "needs_observation", "detail": "Call desktop_observe and pass its observation_id." }));
     }
     if s.takeover.happened() {
@@ -114,12 +132,19 @@ fn act(sess: &Mutex<Session>, memory: &instant::SharedMemory, args: &Value) -> V
         return text(json!({ "status": "blocked", "detail": format!("The same step already ran {} times in a row.", safety::MAX_REPEATS) }));
     }
     s.last = Some((m.action.clone(), streak));
-    match safety::check(&m.action) {
+    match safety::check_with_target(&m.action) {
         safety::Verdict::Block(why) => return text(json!({ "status": "blocked", "detail": why })),
         safety::Verdict::Confirm(why) => {
             return text(json!({ "status": "needs_local_confirmation", "detail": format!("Not run: {why}. This cannot be confirmed over MCP. Ask the user to do it themselves.") }));
         }
         safety::Verdict::Allow => {}
+    }
+    if let instant::Action::At { x, y, click: Some(_) } = &m.action {
+        if let Some(name) = uia::expectation(*x, *y).filter(|n| !n.is_empty()) {
+            if !uia::still_there(*x, *y, &name) {
+                return text(json!({ "status": "stale_elements", "detail": format!("\"{name}\" is no longer there. Call desktop_elements again.") }));
+            }
+        }
     }
     match input::execute(&m.action) {
         Ok(()) => {
@@ -136,6 +161,7 @@ fn act(sess: &Mutex<Session>, memory: &instant::SharedMemory, args: &Value) -> V
 fn call(sess: &Mutex<Session>, memory: &instant::SharedMemory, name: &str, args: &Value) -> Option<Value> {
     Some(match name {
         "desktop_observe" => observe(sess),
+        "desktop_elements" => elements(),
         "desktop_act" => act(sess, memory, args),
         "session_status" => {
             let s = sess.lock().unwrap();
@@ -228,7 +254,7 @@ mod tests {
     fn lists_tools_and_ignores_notifications() {
         let (s, m) = rig();
         let r = handle(&s, &m, &rpc("tools/list", json!({}))).unwrap();
-        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 6);
         assert!(handle(&s, &m, &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).is_none());
         assert_eq!(handle(&s, &m, &rpc("nope", json!({}))).unwrap()["error"]["code"], -32601);
     }

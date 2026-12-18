@@ -35,6 +35,44 @@ fn risky_text(text: &str) -> Option<String> {
     None
 }
 
+/// Words on a control that make clicking it hard to undo.
+const RISKY_LABELS: &[&str] = &[
+    "delete", "remove", "erase", "uninstall", "reset", "discard", "overwrite", "format", "send", "submit", "pay", "purchase", "buy", "publish", "post", "shutdown", "restart",
+];
+const RISKY_PHRASES: &[&str] = &["sign out", "log out", "logout", "shut down", "place order", "empty recycle bin", "don't save", "do not save", "clear all", "clear data", "clear history"];
+
+/// Why clicking something with these labels needs a yes first, if it does.
+pub fn label_risk(labels: &[String]) -> Option<String> {
+    for l in labels {
+        let low = l.to_lowercase();
+        let hit = low.split(|c: char| !c.is_alphanumeric()).any(|w| RISKY_LABELS.contains(&w)) || RISKY_PHRASES.iter().any(|p| low.contains(p));
+        if hit {
+            return Some(format!("this presses \u{201c}{l}\u{201d}"));
+        }
+    }
+    None
+}
+
+/// `check`, plus: a click is judged by what is actually under it, however it was aimed
+/// (a control number, a name, or raw coordinates).
+pub fn check_with_target(action: &Action) -> Verdict {
+    let v = check(action);
+    if v != Verdict::Allow {
+        return v;
+    }
+    let at = match action {
+        Action::At { x, y, click: Some(_) } => Some((*x, *y)),
+        Action::Click { .. } => crate::input::pointer(),
+        _ => None,
+    };
+    if let Some((x, y)) = at {
+        if let Some(why) = label_risk(&crate::uia::labels_at(x, y)) {
+            return Verdict::Confirm(why);
+        }
+    }
+    v
+}
+
 pub fn check(action: &Action) -> Verdict {
     match action {
         Action::Press(keys) => {
@@ -86,6 +124,18 @@ mod tests {
     fn press(s: &str) -> Action {
         Action::Press(s.split('+').map(String::from).collect())
     }
+    #[test]
+    fn risky_labels() {
+        let l = |s: &str| vec![s.to_string()];
+        assert!(label_risk(&l("Delete")).is_some());
+        assert!(label_risk(&l("Send message")).is_some());
+        assert!(label_risk(&l("Sign out")).is_some());
+        assert!(label_risk(&l("Clear history")).is_some());
+        assert!(label_risk(&l("Save")).is_none());
+        assert!(label_risk(&l("Sender settings")).is_none()); // whole words only
+        assert!(label_risk(&[]).is_none());
+    }
+
     #[test]
     fn gate() {
         assert_eq!(check(&press("ctrl+t")), Verdict::Allow);
