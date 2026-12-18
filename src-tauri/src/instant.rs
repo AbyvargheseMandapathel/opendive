@@ -74,6 +74,9 @@ const SHORTCUTS: &[Shortcut] = &[
     Shortcut { phrases: &["back", "go back"], keys: &["alt", "left"], label: "Went back", browser_only: true },
     Shortcut { phrases: &["go forward"], keys: &["alt", "right"], label: "Went forward", browser_only: true },
     Shortcut { phrases: &["reload", "refresh", "reload page", "refresh page", "reload the page", "refresh the page"], keys: &["ctrl", "r"], label: "Reloaded", browser_only: true },
+    Shortcut { phrases: &["full screen", "fullscreen", "go full screen", "go fullscreen", "make it full screen", "exit full screen", "leave full screen", "exit fullscreen", "leave fullscreen"], keys: &["f11"], label: "Toggled full screen", browser_only: true },
+    Shortcut { phrases: &["maximize", "maximise", "maximize window", "maximize the window"], keys: &["win", "up"], label: "Maximized the window", browser_only: false },
+    Shortcut { phrases: &["minimize", "minimise", "minimize window", "minimize the window"], keys: &["win", "down"], label: "Minimized the window", browser_only: false },
     Shortcut { phrases: &["new tab", "open new tab", "open a new tab"], keys: &["ctrl", "t"], label: "Opened a new tab", browser_only: true },
     Shortcut { phrases: &["undo", "undo that", "undo it"], keys: &["ctrl", "z"], label: "Undid that", browser_only: false },
     Shortcut { phrases: &["redo", "redo that"], keys: &["ctrl", "y"], label: "Redid that", browser_only: false },
@@ -395,6 +398,8 @@ mod tests {
     fn browser_only_shortcuts() {
         assert_eq!(run("reload", None), None);
         assert!(run("reload", Some("chrome.exe")).is_some());
+        assert!(matches!(run("full screen", Some("brave.exe")), Some(a) if a == Action::Press(vec!["f11".into()])));
+        assert!(matches!(run("maximize", None), Some(a) if a == Action::Press(vec!["win".into(), "up".into()])));
         assert!(run("go back", Some("Firefox.exe")).is_some());
         assert!(run("undo", None).is_some());
         assert!(run("select all", Some("notepad.exe")).is_some());

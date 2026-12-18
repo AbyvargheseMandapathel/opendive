@@ -11,7 +11,7 @@ use crate::settings::{self, Settings};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-const SYSTEM: &str = "You check whether a computer task has been completed, from a screenshot. Answer with exactly one word: yes or no. Answer yes only if the screenshot clearly shows the task is finished.";
+const SYSTEM: &str = "You check whether a computer task has been completed, from a screenshot and the list of actions already taken. Every listed action ran successfully. Answer yes if the actions cover every part of the task and the screenshot does not contradict it. Some results look different from what you might expect: a browser in full screen shows no tabs, address bar or taskbar; a maximized window fills the screen; a typed message may be out of view. Answer no only if a part of the task clearly has not been done, or the screenshot contradicts it. Answer with exactly one word: yes or no.";
 
 fn question(task: &str, done: &[String]) -> String {
     let steps = if done.is_empty() { "none".to_string() } else { done.join("; ") };
@@ -80,7 +80,7 @@ fn ask_jev(key: &str, task: &str, done: &[String], frame: &Frame) -> Option<bool
         "assets": { asset.clone(): { "type": "image", "format": "jpg", "data_base64": frame.jpeg_b64 } },
         "questions": { "done": {
             "type": "noul",
-            "instructions": "Does the screenshot in `screen` clearly show that the task in `task` has been completed?",
+            "instructions": "Every action in `actions_taken` ran successfully. Is the task in `task` complete, given those actions and the screenshot in `screen`? A browser in full screen shows no tabs or address bar; a maximized window fills the screen.",
             "criteria": { "true": "The screen clearly shows the requested result", "false": "The requested result is not visible yet or something else is shown" }
         }}
     });

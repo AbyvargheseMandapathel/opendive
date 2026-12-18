@@ -400,7 +400,8 @@ pub fn run() {
             // and prints each event to stderr. Nothing is executed.
             if let Ok(phrase) = std::env::var("OPENDIVE_SELFTEST") {
                 app.listen("plan", |ev| eprintln!("PLAN {}", ev.payload()));
-                let _ = app.state::<session::Handle>().start(&phrase, "dry-run");
+                let mode = std::env::var("OPENDIVE_SELFTEST_MODE").unwrap_or_else(|_| "dry-run".into());
+                let _ = app.state::<session::Handle>().start(&phrase, &mode);
             }
 
             if std::env::var_os("OPENDIVE_MODELTEST").is_some() {

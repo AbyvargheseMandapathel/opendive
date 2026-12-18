@@ -34,6 +34,7 @@ wait <ms>              (at most 3000, to let an app open)\n\
 say <short sentence>   (if the task cannot be done; then stop)\n\
 done                   (the task is complete)\n\
 Do exactly what the user asked and nothing more. Never open, play, click or change anything they did not ask for.\n\
+Useful shortcuts: press f11 makes a browser full screen (hides tabs and toolbar; press it again to leave). press win+up maximizes a window, which is NOT full screen. In a video player press f for full screen.\n\
 At most 10 lines per reply.";
 
 const BLIND_EXTRA: &str = "\nclick | double click | right click   (at the current pointer)\n\
@@ -603,110 +604,125 @@ pub fn run(app: &AppHandle, ctx: &JobCtx, text: &str, mode: &str) {
     let rounds = if s.vision && !dry { MAX_ROUNDS } else { 1 };
     let mut error: Option<String> = None;
 
-    for round in 0..rounds {
-        // Read the front window's controls while the screenshot is taken.
-        let mut controls = Joined((!dry).then(|| {
-            std::thread::spawn(|| {
-                let t = Instant::now();
-                (uia::refresh(), t.elapsed())
-            })
-        }));
-        // Look.
-        // The pill steps out of the way for the screenshot, then returns.
-        let frame = if s.vision {
+    let mut attempt = 0;
+    loop {
+        for round in 0..rounds {
+            // Read the front window's controls while the screenshot is taken.
+            let mut controls = Joined((!dry).then(|| {
+                std::thread::spawn(|| {
+                    let t = Instant::now();
+                    (uia::refresh(), t.elapsed())
+                })
+            }));
+            // Look.
+            // The pill steps out of the way for the screenshot, then returns.
+            let frame = if s.vision {
+                r.hide();
+                sleep(Duration::from_millis(120));
+                let shot = capture::grab();
+                r.show();
+                match shot {
+                    Ok(f) => Some(f),
+                    Err(e) => {
+                        error = Some(e);
+                        break;
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(f) = &frame {
+                r.step("ok", format!("Looked at the screen ({}\u{d7}{})", f.w, f.h));
+            }
+            // Check: a small model decides whether the task is already finished, so a
+            // full planning round is skipped when it is.
+            if round > 0 {
+                if let Some(f) = &frame {
+                    let t = Instant::now();
+                    if decide::task_done(&s, text, &r.history, f) == Some(true) {
+                        r.step("ok", format!("Checked the screen: task complete ({} ms)", t.elapsed().as_millis()));
+                        break;
+                    }
+                }
+            }
+            let mut prompt = format!("Foreground app: {}\nTask: {}", r.fg.as_deref().unwrap_or("unknown"), text.trim());
+            if let Some(f) = &frame {
+                prompt.push_str(&format!("\nScreenshot size: {}x{} pixels.", f.w, f.h));
+            }
+            if let Some((Ok((_, items)), took)) = controls.finish() {
+                if !items.is_empty() {
+                    prompt.push_str(&format!("\nControls in the front window (use click #N or click \"name\"):\n{}", uia::prompt_list(&items)));
+                    r.step("ok", format!("Read {} controls ({} ms)", items.len(), took.as_millis()));
+                }
+            }
+            if attempt > 0 {
+                prompt.push_str("\nA check of the screen says the task is NOT complete yet. Look at the screenshot and do only what is still missing.");
+            }
+            if !r.history.is_empty() {
+                prompt.push_str(&format!("\nAlready done (in order): {}.", r.history.join("; ")));
+                prompt.push_str("\nThe screenshot shows the screen now. Check it against the task. If the requested result is already visible (for example the video is playing, the page is open, the text is typed), reply `done` and nothing else. Only continue if a step the user asked for is still missing. Never start another video, tab or item on your own; if unsure, reply `done`.");
+            }
+            let blocks = user_blocks(&prompt, frame.as_ref());
+
+            // Act.
+            r.wants_look = false;
+            let mut buf = String::new();
+            let mut on_text = |chunk: &str| -> bool {
+                buf.push_str(chunk);
+                while let Some(i) = buf.find('\n') {
+                    let line: String = buf.drain(..=i).collect();
+                    if r.handle(line.trim_end(), frame.as_ref()) == Flow::Stop {
+                        return false;
+                    }
+                }
+                !cancel.load(Ordering::Relaxed)
+            };
+            let result = crate::brain::stream(&s, &system, blocks, &cancel, &mut on_text);
+            if result.is_ok() && !cancel.load(Ordering::Relaxed) && !r.finished && !r.wants_look && !buf.trim().is_empty() {
+                let rest = std::mem::take(&mut buf);
+                r.handle(rest.trim(), frame.as_ref());
+            }
+            if let Err(e) = result {
+                if !cancel.load(Ordering::Relaxed) {
+                    error = Some(e);
+                }
+                break;
+            }
+            if cancel.load(Ordering::Relaxed) || r.finished || !r.wants_look {
+                break;
+            }
+            if round + 1 == rounds {
+                emit(app, PlanEvent::Note { text: "Stopped: reached the step limit.".into() });
+            }
+            sleep(Duration::from_millis(700)); // let the screen settle before looking again
+        }
+
+        // Final check: the fast decision model looks at the finished screen and says whether the
+        // task really is done, so a wrong outcome is flagged instead of reported as success.
+        if s.vision && !dry && error.is_none() && s.decision != "off" && !r.history.is_empty() && !cancel.load(Ordering::Relaxed) {
+            sleep(Duration::from_millis(900));
             r.hide();
             sleep(Duration::from_millis(120));
             let shot = capture::grab();
             r.show();
-            match shot {
-                Ok(f) => Some(f),
-                Err(e) => {
-                    error = Some(e);
-                    break;
-                }
-            }
-        } else {
-            None
-        };
-        if let Some(f) = &frame {
-            r.step("ok", format!("Looked at the screen ({}\u{d7}{})", f.w, f.h));
-        }
-        // Check: a small model decides whether the task is already finished, so a
-        // full planning round is skipped when it is.
-        if round > 0 {
-            if let Some(f) = &frame {
+            if let Ok(f) = shot {
                 let t = Instant::now();
-                if decide::task_done(&s, text, &r.history, f) == Some(true) {
-                    r.step("ok", format!("Checked the screen: task complete ({} ms)", t.elapsed().as_millis()));
-                    break;
+                match decide::task_done(&s, text, &r.history, &f) {
+                    Some(true) => r.step("ok", format!("Verified: the screen shows the task is done ({} ms)", t.elapsed().as_millis())),
+                    Some(false) if attempt == 0 => {
+                    // The check says something is still missing: look again and finish the job, once.
+                    r.step("ok", "Not finished yet, trying again".to_string());
+                    r.finished = false;
+                    r.wants_look = false;
+                    attempt += 1;
+                    continue;
                 }
-            }
-        }
-        let mut prompt = format!("Foreground app: {}\nTask: {}", r.fg.as_deref().unwrap_or("unknown"), text.trim());
-        if let Some(f) = &frame {
-            prompt.push_str(&format!("\nScreenshot size: {}x{} pixels.", f.w, f.h));
-        }
-        if let Some((Ok((_, items)), took)) = controls.finish() {
-            if !items.is_empty() {
-                prompt.push_str(&format!("\nControls in the front window (use click #N or click \"name\"):\n{}", uia::prompt_list(&items)));
-                r.step("ok", format!("Read {} controls ({} ms)", items.len(), took.as_millis()));
-            }
-        }
-        if !r.history.is_empty() {
-            prompt.push_str(&format!("\nAlready done (in order): {}.", r.history.join("; ")));
-            prompt.push_str("\nThe screenshot shows the screen now. Check it against the task. If the requested result is already visible (for example the video is playing, the page is open, the text is typed), reply `done` and nothing else. Only continue if a step the user asked for is still missing. Never start another video, tab or item on your own; if unsure, reply `done`.");
-        }
-        let blocks = user_blocks(&prompt, frame.as_ref());
-
-        // Act.
-        r.wants_look = false;
-        let mut buf = String::new();
-        let mut on_text = |chunk: &str| -> bool {
-            buf.push_str(chunk);
-            while let Some(i) = buf.find('\n') {
-                let line: String = buf.drain(..=i).collect();
-                if r.handle(line.trim_end(), frame.as_ref()) == Flow::Stop {
-                    return false;
-                }
-            }
-            !cancel.load(Ordering::Relaxed)
-        };
-        let result = crate::brain::stream(&s, &system, blocks, &cancel, &mut on_text);
-        if result.is_ok() && !cancel.load(Ordering::Relaxed) && !r.finished && !r.wants_look && !buf.trim().is_empty() {
-            let rest = std::mem::take(&mut buf);
-            r.handle(rest.trim(), frame.as_ref());
-        }
-        if let Err(e) = result {
-            if !cancel.load(Ordering::Relaxed) {
-                error = Some(e);
-            }
-            break;
-        }
-        if cancel.load(Ordering::Relaxed) || r.finished || !r.wants_look {
-            break;
-        }
-        if round + 1 == rounds {
-            emit(app, PlanEvent::Note { text: "Stopped: reached the step limit.".into() });
-        }
-        sleep(Duration::from_millis(700)); // let the screen settle before looking again
-    }
-
-    // Final check: the fast decision model looks at the finished screen and says whether the
-    // task really is done, so a wrong outcome is flagged instead of reported as success.
-    if s.vision && !dry && error.is_none() && s.decision != "off" && !r.history.is_empty() && !cancel.load(Ordering::Relaxed) {
-        sleep(Duration::from_millis(900));
-        r.hide();
-        sleep(Duration::from_millis(120));
-        let shot = capture::grab();
-        r.show();
-        if let Ok(f) = shot {
-            let t = Instant::now();
-            match decide::task_done(&s, text, &r.history, &f) {
-                Some(true) => r.step("ok", format!("Verified: the screen shows the task is done ({} ms)", t.elapsed().as_millis())),
                 Some(false) => r.step("blocked", "Could not confirm the task is complete. Please check the screen.".to_string()),
-                None => {}
+                    None => {}
+                }
             }
         }
+        break;
     }
 
     alive.store(false, Ordering::Relaxed);
