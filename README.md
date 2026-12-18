@@ -30,6 +30,29 @@ OpenDive lives in your system tray. Press **Ctrl+Space**, type or say a request,
 - **Push-to-talk voice** with live text as you speak. Use the Windows built-in recognizer, or an **offline Whisper model** (tiny, base or small) that runs on your PC.
 - **Safe by default.** Every command goes through a safety gate, risky ones ask first, and **Esc** stops everything.
 
+## Use it from coding agents (MCP)
+
+`opendive mcp` is a stdio MCP server, so Claude Code, Codex, Cursor or OpenCode can see and drive your PC. Run `opendive mcp --print-config` for a ready-to-paste client entry.
+
+| Tool | What it does |
+|---|---|
+| `desktop_observe` | Screenshot plus an `observation_id` |
+| `desktop_act` | One command (`click 640 360`, `type hi`, `press ctrl+t`). Clicks must name the latest `observation_id`, so a click can never land on a picture the model did not see |
+| `session_status`, `session_stop`, `session_resume` | Stop everything at once and release held keys and buttons |
+
+Risky steps (closing windows, deleting, destructive typed commands) are **not run** over MCP and cannot be confirmed over MCP. Only a person at the PC can approve them. Esc or moving the mouse stops the session.
+
+## Check it works
+
+```
+opendive doctor [--json]   screen, input, planner, key, endpoint and microphone checks
+opendive bench  [--json]   capture and command latency, p50 and p95
+```
+
+## Other models
+
+Settings → Planner → **Other** runs the planner on OpenAI, DeepSeek, Gemini, Ollama (local, no key) or any OpenAI-compatible server. Keys come from `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY` or `OPENDIVE_PROVIDER_KEY`, or Windows Credential Manager.
+
 ## Screenshots
 
 <table>

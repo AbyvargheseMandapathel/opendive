@@ -1,6 +1,11 @@
+mod brain;
 mod capture;
+pub mod cli;
 mod decide;
+mod doctor;
+mod guard;
 mod input;
+mod mcp;
 mod localvoice;
 mod instant;
 mod plan;
@@ -221,6 +226,10 @@ struct SettingsView {
     cli_found: Option<String>,
     has_api_key: bool,
     has_jev_key: bool,
+    provider: String,
+    provider_model: String,
+    provider_url: String,
+    has_provider_key: bool,
 }
 
 fn view(app: &AppHandle) -> SettingsView {
@@ -229,6 +238,10 @@ fn view(app: &AppHandle) -> SettingsView {
         cli_found: settings::find_cli(&s).map(|p| p.display().to_string()),
         has_api_key: settings::api_key().is_some(),
         has_jev_key: settings::jev_key().is_some(),
+        has_provider_key: settings::provider_key(&s.provider).is_some(),
+        provider: s.provider,
+        provider_model: s.provider_model,
+        provider_url: s.provider_url,
         backend: s.backend,
         cli_model: s.cli_model,
         api_model: s.api_model,
@@ -248,9 +261,9 @@ fn get_settings(app: AppHandle) -> SettingsView {
 }
 
 #[tauri::command]
-fn save_settings(app: AppHandle, backend: String, cli_model: String, api_model: String, vision: bool, decision: String, decision_model: String, local_url: String, voice_engine: String, voice_model: String, api_key: Option<String>, jev_key: Option<String>) -> Result<SettingsView, String> {
+fn save_settings(app: AppHandle, backend: String, cli_model: String, api_model: String, vision: bool, decision: String, decision_model: String, local_url: String, voice_engine: String, voice_model: String, api_key: Option<String>, jev_key: Option<String>, provider: Option<String>, provider_model: Option<String>, provider_url: Option<String>, provider_key: Option<String>) -> Result<SettingsView, String> {
     let mut s = settings::load(&app);
-    if backend == "cli" || backend == "api" {
+    if ["cli", "api", "other"].contains(&backend.as_str()) {
         s.backend = backend;
     }
     if !cli_model.trim().is_empty() {
@@ -275,7 +288,19 @@ fn save_settings(app: AppHandle, backend: String, cli_model: String, api_model: 
     if localvoice::MODELS.iter().any(|m| m.0 == voice_model) {
         s.voice_model = voice_model;
     }
+    if let Some(p) = provider.filter(|p| brain::preset(p).is_some()) {
+        s.provider = p;
+    }
+    if let Some(m) = provider_model {
+        s.provider_model = m.trim().into();
+    }
+    if let Some(u) = provider_url {
+        s.provider_url = u.trim().into();
+    }
     settings::save(&app, &s)?;
+    if let Some(k) = provider_key {
+        settings::set_provider_key(&s.provider, &k)?;
+    }
     if let Some(k) = api_key {
         settings::set_api_key(&k)?;
     }

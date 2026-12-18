@@ -7,7 +7,7 @@ use crate::capture::{self, Frame};
 use crate::decide;
 use crate::input;
 use crate::instant::{self, Action, ClickButton, SharedMemory};
-use crate::safety::{self, Verdict, MAX_COMMANDS};
+use crate::safety::{self, Verdict, MAX_COMMANDS, MAX_REPEATS};
 use crate::settings::{self, Settings};
 use regex::Regex;
 use serde::Serialize;
@@ -135,7 +135,7 @@ fn clock_strokes(cx: f64, cy: f64, r: f64, hour: u32, minute: u32) -> Vec<Vec<(f
     out
 }
 
-enum Line {
+pub(crate) enum Line {
     Act(instant::Matched),
     Say(String),
     Look,
@@ -144,7 +144,7 @@ enum Line {
     Unknown(String),
 }
 
-fn parse_line(raw: &str, fg: Option<&str>, frame: Option<&Frame>, memory: &SharedMemory) -> Line {
+pub(crate) fn parse_line(raw: &str, fg: Option<&str>, frame: Option<&Frame>, memory: &SharedMemory) -> Line {
     let t = raw.trim().trim_start_matches(['-', '*', '>', '`']).trim().trim_end_matches('`').trim();
     if t.is_empty() {
         return Line::Skip;
@@ -307,7 +307,7 @@ pub(crate) fn stream_cli(s: &Settings, system: &str, blocks: Blocks, cancel: &Ar
     result
 }
 
-fn stream_api(s: &Settings, system: &str, blocks: Blocks, cancel: &Arc<AtomicBool>, on_text: &mut dyn FnMut(&str) -> bool) -> Result<(), String> {
+pub(crate) fn stream_api(s: &Settings, system: &str, blocks: Blocks, cancel: &Arc<AtomicBool>, on_text: &mut dyn FnMut(&str) -> bool) -> Result<(), String> {
     let key = settings::api_key().ok_or("No Anthropic API key. Add one in Settings.")?;
     let body = json!({
         "model": s.api_model, "max_tokens": 400, "stream": true, "system": system,
@@ -370,6 +370,9 @@ struct Run<'a> {
     wants_look: bool,
     finished: bool,
     first_line_seen: bool,
+    /// The last action that ran and how many times in a row, for the repeat guard.
+    last_action: Option<(Action, usize)>,
+    takeover: crate::guard::Takeover,
 }
 
 impl Run<'_> {
@@ -428,6 +431,24 @@ impl Run<'_> {
             self.finished = true;
             return Flow::Stop;
         }
+        // Takeover: the pointer is not where our last action left it, so a person moved it.
+        if !self.dry && self.takeover.happened() {
+            self.step("blocked", "You moved the mouse, so I stopped. Say it again to continue.".into());
+            self.cancel.store(true, Ordering::Relaxed);
+            self.finished = true;
+            return Flow::Stop;
+        }
+        // Repeat guard: a model stuck in a loop must not hammer the same action forever.
+        let streak = match &self.last_action {
+            Some((a, n)) if *a == m.action => n + 1,
+            _ => 1,
+        };
+        if streak > MAX_REPEATS && !matches!(m.action, Action::Scroll(_) | Action::Wait(_)) {
+            self.step("blocked", format!("Blocked {}: the same step already ran {MAX_REPEATS} times in a row", m.heard));
+            self.finished = true;
+            return Flow::Stop;
+        }
+        self.last_action = Some((m.action.clone(), streak));
         match safety::check(&m.action) {
             Verdict::Block(why) => {
                 self.step("blocked", format!("Blocked {}: {why}", m.heard));
@@ -442,6 +463,7 @@ impl Run<'_> {
                 *self.rt.confirm_tx.lock().unwrap() = None;
                 crate::collapse(self.app);
                 sleep(Duration::from_millis(250));
+                self.takeover.mark(); // answering Confirm moved the mouse; that is not a takeover
                 if !allow {
                     self.step("skipped", format!("Skipped {}", m.heard));
                     return Flow::Go;
@@ -455,6 +477,7 @@ impl Run<'_> {
         }
         match input::execute(&m.action) {
             Ok(()) => {
+                self.takeover.mark();
                 self.step("ok", m.label.clone());
                 self.history.push(m.label);
             }
@@ -490,6 +513,8 @@ pub fn run(app: &AppHandle, text: &str, mode: &str) {
         wants_look: false,
         finished: false,
         first_line_seen: false,
+        last_action: None,
+        takeover: Default::default(),
     };
 
     // Shrink to the pill so focus returns to the app you were using.
@@ -572,11 +597,7 @@ pub fn run(app: &AppHandle, text: &str, mode: &str) {
             }
             !cancel.load(Ordering::Relaxed)
         };
-        let result = if s.backend == "api" {
-            stream_api(&s, &system, blocks, &cancel, &mut on_text)
-        } else {
-            stream_cli(&s, &system, blocks, &cancel, &mut on_text)
-        };
+        let result = crate::brain::stream(&s, &system, blocks, &cancel, &mut on_text);
         if result.is_ok() && !cancel.load(Ordering::Relaxed) && !r.finished && !r.wants_look && !buf.trim().is_empty() {
             let rest = std::mem::take(&mut buf);
             r.handle(rest.trim(), frame.as_ref());
@@ -615,6 +636,9 @@ pub fn run(app: &AppHandle, text: &str, mode: &str) {
     }
 
     alive.store(false, Ordering::Relaxed);
+    if !dry {
+        input::release_all();
+    }
     if cancel.load(Ordering::Relaxed) {
         emit(app, PlanEvent::Note { text: "Stopped.".into() });
     } else if let Some(e) = error {

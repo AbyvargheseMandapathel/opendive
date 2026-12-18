@@ -7,7 +7,7 @@ import { Mark, STATE_WORD, type BuddyState } from "./components/Mark";
 type Mode = "dry-run" | "background" | "drive";
 interface Step { text: string; ms: number; status?: string }
 const VOICE_MODELS = [{ id: "tiny.en", label: "Tiny", mb: 75 }, { id: "base.en", label: "Base", mb: 148 }, { id: "small.en", label: "Small", mb: 466 }];
-interface Cfg { backend: "cli" | "api"; cli_model: string; api_model: string; vision: boolean; decision: "off" | "auto" | "jev" | "api" | "cli" | "local"; decision_model: string; local_url: string; voice_engine: "windows" | "local"; voice_model: string; voice_models_installed: string[]; cli_found: string | null; has_api_key: boolean; has_jev_key: boolean }
+interface Cfg { backend: "cli" | "api" | "other"; cli_model: string; api_model: string; vision: boolean; decision: "off" | "auto" | "jev" | "api" | "cli" | "local"; decision_model: string; local_url: string; voice_engine: "windows" | "local"; voice_model: string; voice_models_installed: string[]; cli_found: string | null; has_api_key: boolean; has_jev_key: boolean; provider: string; provider_model: string; provider_url: string; has_provider_key: boolean }
 type VoiceEvent =
   | { kind: "listening" }
   | { kind: "partial"; text: string }
@@ -36,6 +36,7 @@ interface Run {
 const DEMO = typeof location !== "undefined" ? new URLSearchParams(location.search).get("demo") : null;
 const DEMO_CFG: Cfg = {
   backend: "cli", cli_model: "haiku", api_model: "claude-haiku-5-5", vision: true, decision: "auto",
+  provider: "openai", provider_model: "", provider_url: "", has_provider_key: false,
   decision_model: "claude-haiku-5-5", local_url: "http://127.0.0.1:11434/v1",
   cli_found: "C:\\Users\\you\\.vscode\\extensions\\claude-code\\claude.exe", has_api_key: true, has_jev_key: false, voice_engine: "windows", voice_model: "base.en", voice_models_installed: [],
 };
@@ -419,10 +420,14 @@ function SettingsPanel({ cfg, onSaved }: { cfg: Cfg; onSaved: (c: Cfg) => void }
   }, []);
   const [key, setKey] = useState("");
   const [jevKey, setJevKey] = useState("");
+  const [provider, setProvider] = useState(cfg.provider);
+  const [providerModel, setProviderModel] = useState(cfg.provider_model);
+  const [providerUrl, setProviderUrl] = useState(cfg.provider_url);
+  const [providerKey, setProviderKey] = useState("");
   const [err, setErr] = useState("");
   const save = async () => {
     try {
-      onSaved(await invoke<Cfg>("save_settings", { backend, cliModel, apiModel, vision, decision, decisionModel, localUrl, voiceEngine, voiceModel, apiKey: key ? key : null, jevKey: jevKey ? jevKey : null }));
+      onSaved(await invoke<Cfg>("save_settings", { backend, cliModel, apiModel, vision, decision, decisionModel, localUrl, voiceEngine, voiceModel, apiKey: key ? key : null, jevKey: jevKey ? jevKey : null, provider, providerModel, providerUrl, providerKey: providerKey ? providerKey : null }));
     } catch (e) { setErr(String(e)); }
   };
   return (
@@ -431,8 +436,21 @@ function SettingsPanel({ cfg, onSaved }: { cfg: Cfg; onSaved: (c: Cfg) => void }
       <div className="segments">
         <button className={backend === "cli" ? "on" : ""} onClick={() => setBackend("cli")}>Claude CLI</button>
         <button className={backend === "api" ? "on" : ""} onClick={() => setBackend("api")}>Anthropic API</button>
+        <button className={backend === "other" ? "on" : ""} onClick={() => setBackend("other")}>Other</button>
       </div>
-      {backend === "cli" ? (
+      {backend === "other" ? (
+        <>
+          <p className="blurb">OpenAI, DeepSeek, Gemini, Ollama (local, no key) or any OpenAI-compatible server. Keys go in Windows Credential Manager.</p>
+          <div className="segments">
+            {["openai", "deepseek", "gemini", "ollama", "custom"].map((p) => (
+              <button key={p} className={provider === p ? "on" : ""} onClick={() => setProvider(p)}>{p}</button>
+            ))}
+          </div>
+          <label>Model<input value={providerModel} placeholder="default for this provider" onChange={(e) => setProviderModel(e.target.value)} spellCheck={false} /></label>
+          {provider === "custom" && <label>Server address<input value={providerUrl} placeholder="http://127.0.0.1:8000/v1" onChange={(e) => setProviderUrl(e.target.value)} spellCheck={false} /></label>}
+          {provider !== "ollama" && <label>API key<input type="password" value={providerKey} placeholder={cfg.has_provider_key && cfg.provider === provider ? "Saved. Paste to replace." : "key"} onChange={(e) => setProviderKey(e.target.value)} /></label>}
+        </>
+      ) : backend === "cli" ? (
         <>
           <p className="blurb">Uses your Claude login. No key needed. About 5 s to start each request.</p>
           <label>Model<input value={cliModel} onChange={(e) => setCliModel(e.target.value)} spellCheck={false} /></label>

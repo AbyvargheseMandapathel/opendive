@@ -24,11 +24,16 @@ pub struct Settings {
     pub voice_engine: String,
     /// Offline model: "tiny.en", "base.en" or "small.en".
     pub voice_model: String,
+    /// Used when `backend` is "other": "openai", "deepseek", "gemini", "ollama" or "custom".
+    pub provider: String,
+    pub provider_model: String,
+    /// Only for "custom" (any OpenAI-compatible server). Empty uses the provider's default address.
+    pub provider_url: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { backend: "cli".into(), cli_model: "haiku".into(), api_model: "claude-haiku-5-5".into(), cli_path: None, vision: true, decision: "auto".into(), decision_model: "claude-haiku-5-5".into(), local_url: "http://127.0.0.1:11434/v1".into(), voice_engine: "local".into(), voice_model: "base.en".into() }
+        Self { backend: "cli".into(), cli_model: "haiku".into(), api_model: "claude-haiku-5-5".into(), cli_path: None, vision: true, decision: "auto".into(), decision_model: "claude-haiku-5-5".into(), local_url: "http://127.0.0.1:11434/v1".into(), voice_engine: "local".into(), voice_model: "base.en".into(), provider: "openai".into(), provider_model: String::new(), provider_url: String::new() }
     }
 }
 
@@ -45,6 +50,41 @@ pub fn load(app: &AppHandle) -> Settings {
 pub fn save(app: &AppHandle, s: &Settings) -> Result<(), String> {
     let f = file(app).ok_or("no config directory")?;
     std::fs::write(f, serde_json::to_string_pretty(s).unwrap()).map_err(|e| e.to_string())
+}
+
+/// Settings read without the app window, for `opendive mcp`, `doctor` and `bench`.
+pub fn load_standalone() -> Settings {
+    std::env::var_os("APPDATA")
+        .map(|d| PathBuf::from(d).join("app.opendive.desktop").join("settings.json"))
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn provider_entry(provider: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new("opendive-desktop", &format!("provider-{provider}-key")).map_err(|e| e.to_string())
+}
+
+/// Key for an OpenAI-compatible provider: the environment first, then Credential Manager.
+pub fn provider_key(provider: &str) -> Option<String> {
+    for var in crate::brain::key_vars(provider) {
+        if let Ok(k) = std::env::var(var) {
+            if !k.is_empty() {
+                return Some(k);
+            }
+        }
+    }
+    provider_entry(provider).ok()?.get_password().ok()
+}
+
+pub fn set_provider_key(provider: &str, key: &str) -> Result<(), String> {
+    let e = provider_entry(provider)?;
+    if key.trim().is_empty() {
+        let _ = e.delete_credential();
+        Ok(())
+    } else {
+        e.set_password(key.trim()).map_err(|e| e.to_string())
+    }
 }
 
 fn entry() -> Result<keyring::Entry, String> {

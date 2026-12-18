@@ -8,7 +8,16 @@ use xcap::Monitor;
 const MAX_WIDTH: u32 = 1280;
 const JPEG_QUALITY: u8 = 70;
 
+static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The id of the newest screenshot. A pointer command is only valid against this one.
+pub fn latest_id() -> u64 {
+    LATEST.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 pub struct Frame {
+    /// Identifies this exact screenshot, so a click cannot land on a picture the model did not see.
+    pub id: u64,
     pub jpeg_b64: String,
     /// Size of the picture the model sees.
     pub w: u32,
@@ -30,7 +39,7 @@ impl Frame {
 
 #[cfg(test)]
 pub fn test_frame() -> Frame {
-    Frame { jpeg_b64: String::new(), w: 100, h: 100, screen_w: 200, screen_h: 200, origin_x: 0, origin_y: 0 }
+    Frame { id: 0, jpeg_b64: String::new(), w: 100, h: 100, screen_w: 200, screen_h: 200, origin_x: 0, origin_y: 0 }
 }
 
 pub fn grab() -> Result<Frame, String> {
@@ -49,7 +58,9 @@ pub fn grab() -> Result<Frame, String> {
     JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY)
         .encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
         .map_err(|e| format!("could not encode the screenshot: {e}"))?;
+    let id = LATEST.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     Ok(Frame {
+        id,
         jpeg_b64: base64::engine::general_purpose::STANDARD.encode(&jpeg),
         w,
         h,
@@ -66,7 +77,7 @@ mod tests {
 
     #[test]
     fn maps_points_back_to_the_screen() {
-        let f = Frame { jpeg_b64: String::new(), w: 1280, h: 720, screen_w: 2560, screen_h: 1440, origin_x: 0, origin_y: 0 };
+        let f = Frame { id: 0, jpeg_b64: String::new(), w: 1280, h: 720, screen_w: 2560, screen_h: 1440, origin_x: 0, origin_y: 0 };
         assert_eq!(f.to_screen(640, 360), (1280, 720));
         assert_eq!(f.to_screen(-5, 99999), (0, 1438));
     }

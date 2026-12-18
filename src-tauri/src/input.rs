@@ -45,7 +45,16 @@ pub fn key_from_name(name: &str) -> Option<Key> {
 pub fn execute(action: &Action) -> Result<(), String> {
     match action {
         Action::Wait(ms) => {
-            sleep(Duration::from_millis(*ms));
+            // Sleep in short slices so Esc stops a wait right away.
+            let mut left = *ms;
+            while left > 0 {
+                if esc_down() {
+                    return Err("stopped".into());
+                }
+                let step = left.min(50);
+                sleep(Duration::from_millis(step));
+                left -= step;
+            }
             return Ok(());
         }
         Action::Open(name) => return open_app(name),
@@ -113,7 +122,19 @@ pub fn execute(action: &Action) -> Result<(), String> {
     }
 }
 
-#[allow(dead_code)]
+/// Let go of every mouse button and modifier key. Called whenever a run ends, however it ends,
+/// so a stopped drag or half-sent shortcut never leaves something held down.
+pub fn release_all() {
+    if let Ok(mut e) = Enigo::new(&Settings::default()) {
+        for b in [Button::Left, Button::Right, Button::Middle] {
+            let _ = e.button(b, Direction::Release);
+        }
+        for k in [Key::Control, Key::Shift, Key::Alt, Key::Meta] {
+            let _ = e.key(k, Direction::Release);
+        }
+    }
+}
+
 pub fn pointer() -> Option<(i32, i32)> {
     Enigo::new(&Settings::default()).ok()?.location().ok()
 }
