@@ -9,6 +9,7 @@ use crate::input;
 use crate::instant::{self, Action, ClickButton, SharedMemory};
 use crate::safety::{self, Verdict, MAX_COMMANDS, MAX_REPEATS};
 use crate::settings::{self, Settings};
+use crate::session::JobCtx;
 use crate::uia;
 use regex::Regex;
 use serde::Serialize;
@@ -16,7 +17,6 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -65,14 +65,34 @@ pub enum PlanEvent {
     Error { message: String },
 }
 
-#[derive(Default)]
-pub struct Runtime {
-    pub cancel: Arc<AtomicBool>,
-    pub confirm_tx: Mutex<Option<Sender<bool>>>,
+thread_local! {
+    /// The generation of the run on this thread, stamped on everything it emits.
+    static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Serialize, Clone)]
+struct Envelope {
+    generation: u64,
+    #[serde(flatten)]
+    event: PlanEvent,
 }
 
 fn emit(app: &AppHandle, e: PlanEvent) {
-    let _ = app.emit("plan", e);
+    let generation = GENERATION.with(|g| g.get());
+    let _ = app.emit("plan", Envelope { generation, event: e });
+}
+
+/// A thread that is always joined, even on an early exit.
+struct Joined<T>(Option<std::thread::JoinHandle<T>>);
+impl<T> Joined<T> {
+    fn finish(&mut self) -> Option<T> {
+        self.0.take().and_then(|h| h.join().ok())
+    }
+}
+impl<T> Drop for Joined<T> {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
 }
 
 static OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^open\s+(.+)$").unwrap());
@@ -385,7 +405,7 @@ enum Flow {
 /// Everything one run shares across rounds.
 struct Run<'a> {
     app: &'a AppHandle,
-    rt: &'a Runtime,
+    ctx: &'a JobCtx,
     win: Option<WebviewWindow>,
     memory: &'a SharedMemory,
     cancel: Arc<AtomicBool>,
@@ -460,10 +480,16 @@ impl Run<'_> {
             return Flow::Stop;
         }
         // Takeover: the pointer is not where our last action left it, so a person moved it.
+        // Pause and wait: Resume re-reads the screen and re-plans, Stop ends the run.
         if !self.dry && self.takeover.happened() {
-            self.step("blocked", "You moved the mouse, so I stopped. Say it again to continue.".into());
-            self.cancel.store(true, Ordering::Relaxed);
-            self.finished = true;
+            self.step("skipped", "You moved the mouse, so I paused. Resume or stop.".into());
+            if self.ctx.paused() {
+                self.takeover.mark();
+                self.step("ok", "Resumed: looking at the screen again".into());
+                self.wants_look = true;
+            } else {
+                self.finished = true;
+            }
             return Flow::Stop;
         }
         // Repeat guard: a model stuck in a loop must not hammer the same action forever.
@@ -493,12 +519,9 @@ impl Run<'_> {
                 return Flow::Go;
             }
             Verdict::Confirm(why) if !self.dry => {
-                let (tx, rx): (Sender<bool>, Receiver<bool>) = std::sync::mpsc::channel();
-                *self.rt.confirm_tx.lock().unwrap() = Some(tx);
                 crate::expand(self.app); // the panel drops down so you can answer
                 emit(self.app, PlanEvent::Confirm { reason: why, text: m.heard.clone() });
-                let allow = rx.recv_timeout(Duration::from_secs(90)).unwrap_or(false);
-                *self.rt.confirm_tx.lock().unwrap() = None;
+                let allow = self.ctx.confirm();
                 crate::collapse(self.app);
                 sleep(Duration::from_millis(250));
                 self.takeover.mark(); // answering Confirm moved the mouse; that is not a takeover
@@ -529,17 +552,16 @@ impl Run<'_> {
     }
 }
 
-pub fn run(app: &AppHandle, text: &str, mode: &str) {
-    let rt = app.state::<Runtime>();
+pub fn run(app: &AppHandle, ctx: &JobCtx, text: &str, mode: &str) {
+    GENERATION.with(|g| g.set(ctx.generation));
     let memory = app.state::<SharedMemory>();
-    let cancel = rt.cancel.clone();
-    cancel.store(false, Ordering::Relaxed);
+    let cancel = ctx.cancel.clone();
     let dry = mode == "dry-run";
     let s = settings::load(app);
 
     let mut r = Run {
         app,
-        rt: &rt,
+        ctx,
         win: app.get_webview_window("main"),
         memory: &memory,
         cancel: cancel.clone(),
@@ -562,25 +584,33 @@ pub fn run(app: &AppHandle, text: &str, mode: &str) {
         r.fg = input::foreground_app();
     }
 
-    // Esc is a global kill-switch while a run is live.
+    // Esc is a global kill-switch while a run is live. The watcher belongs to this run and is joined at its end.
     let alive = Arc::new(AtomicBool::new(true));
-    {
-        let (alive, cancel) = (alive.clone(), cancel.clone());
+    let mut esc = Joined(Some({
+        let (alive, owner) = (alive.clone(), ctx.owner());
         std::thread::spawn(move || {
             while alive.load(Ordering::Relaxed) {
                 if input::esc_down() {
-                    cancel.store(true, Ordering::Relaxed);
+                    owner.stop();
+                    break;
                 }
                 sleep(Duration::from_millis(30));
             }
-        });
-    }
+        })
+    }));
 
     let system = system_prompt(s.vision);
     let rounds = if s.vision && !dry { MAX_ROUNDS } else { 1 };
     let mut error: Option<String> = None;
 
     for round in 0..rounds {
+        // Read the front window's controls while the screenshot is taken.
+        let mut controls = Joined((!dry).then(|| {
+            std::thread::spawn(|| {
+                let t = Instant::now();
+                (uia::refresh(), t.elapsed())
+            })
+        }));
         // Look.
         // The pill steps out of the way for the screenshot, then returns.
         let frame = if s.vision {
@@ -616,13 +646,10 @@ pub fn run(app: &AppHandle, text: &str, mode: &str) {
         if let Some(f) = &frame {
             prompt.push_str(&format!("\nScreenshot size: {}x{} pixels.", f.w, f.h));
         }
-        if !dry {
-            let t = Instant::now();
-            if let Ok((_, items)) = uia::refresh() {
-                if !items.is_empty() {
-                    prompt.push_str(&format!("\nControls in the front window (use click #N or click \"name\"):\n{}", uia::prompt_list(&items)));
-                    r.step("ok", format!("Read {} controls ({} ms)", items.len(), t.elapsed().as_millis()));
-                }
+        if let Some((Ok((_, items)), took)) = controls.finish() {
+            if !items.is_empty() {
+                prompt.push_str(&format!("\nControls in the front window (use click #N or click \"name\"):\n{}", uia::prompt_list(&items)));
+                r.step("ok", format!("Read {} controls ({} ms)", items.len(), took.as_millis()));
             }
         }
         if !r.history.is_empty() {
@@ -683,9 +710,7 @@ pub fn run(app: &AppHandle, text: &str, mode: &str) {
     }
 
     alive.store(false, Ordering::Relaxed);
-    if !dry {
-        input::release_all();
-    }
+    esc.finish();
     if cancel.load(Ordering::Relaxed) {
         emit(app, PlanEvent::Note { text: "Stopped.".into() });
     } else if let Some(e) = error {

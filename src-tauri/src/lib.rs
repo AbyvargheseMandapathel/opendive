@@ -10,6 +10,7 @@ mod localvoice;
 mod instant;
 mod plan;
 mod safety;
+mod session;
 mod settings;
 mod uia;
 mod voice;
@@ -190,26 +191,36 @@ async fn run_text(
     Ok(result)
 }
 
-/// Stream a plan from the model and run it line by line. Progress arrives as
-/// `plan` events; the command returns when the run is over.
+/// Start a planned run. Progress arrives as `plan` events; the command returns when the
+/// run is over. Starting while another run is live stops that one first (newest wins).
 #[tauri::command]
-async fn plan_text(app: AppHandle, text: String, mode: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || plan::run(&app, &text, &mode)).await.map_err(|e| e.to_string())
+async fn plan_text(owner: tauri::State<'_, session::Handle>, text: String, mode: String) -> Result<(), String> {
+    let done = owner.start(&text, &mode);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = done.recv();
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn cancel_run(rt: tauri::State<'_, plan::Runtime>) {
-    rt.cancel.store(true, Ordering::Relaxed);
-    if let Some(tx) = rt.confirm_tx.lock().unwrap().take() {
-        let _ = tx.send(false);
-    }
+fn cancel_run(owner: tauri::State<'_, session::Handle>) {
+    owner.stop();
 }
 
 #[tauri::command]
-fn answer_confirm(rt: tauri::State<'_, plan::Runtime>, allow: bool) {
-    if let Some(tx) = rt.confirm_tx.lock().unwrap().take() {
-        let _ = tx.send(allow);
-    }
+fn answer_confirm(owner: tauri::State<'_, session::Handle>, allow: bool) {
+    owner.answer(allow);
+}
+
+#[tauri::command]
+fn resume_run(owner: tauri::State<'_, session::Handle>) {
+    owner.resume();
+}
+
+#[tauri::command]
+fn session_state(owner: tauri::State<'_, session::Handle>) -> session::State {
+    owner.state()
 }
 
 #[derive(Serialize)]
@@ -349,7 +360,6 @@ pub fn run() {
     }
     builder
         .manage(Mutex::new(Memory::default()) as SharedMemory)
-        .manage(plan::Runtime::default())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |app, sc, ev| {
@@ -365,8 +375,18 @@ pub fn run() {
                 })
                 .build(),
         )
-        .invoke_handler(tauri::generate_handler![open_privacy_settings, start_listening, stop_listening, run_text, plan_text, cancel_run, answer_confirm, get_settings, save_settings, set_layout, collapse_window, download_voice_model])
+        .invoke_handler(tauri::generate_handler![open_privacy_settings, start_listening, stop_listening, run_text, plan_text, cancel_run, answer_confirm, resume_run, session_state, get_settings, save_settings, set_layout, collapse_window, download_voice_model])
         .setup(move |app| {
+            // The one owner of run state: every start, stop, answer and pause goes through it.
+            let run_app = app.handle().clone();
+            let note_app = app.handle().clone();
+            app.manage(session::Handle::spawn(
+                std::sync::Arc::new(move |ctx, text, mode| plan::run(&run_app, ctx, text, mode)),
+                std::sync::Arc::new(move |state, generation| {
+                    let _ = note_app.emit("session", serde_json::json!({ "state": state, "generation": generation }));
+                }),
+                std::sync::Arc::new(input::release_all),
+            ));
             let _ = app.global_shortcut().register(talk);
             if app.global_shortcut().register(shortcut).is_err() {
                 // Ctrl+Space can be taken by an input method or another instance.
@@ -380,8 +400,7 @@ pub fn run() {
             // and prints each event to stderr. Nothing is executed.
             if let Ok(phrase) = std::env::var("OPENDIVE_SELFTEST") {
                 app.listen("plan", |ev| eprintln!("PLAN {}", ev.payload()));
-                let h = app.handle().clone();
-                std::thread::spawn(move || plan::run(&h, &phrase, "dry-run"));
+                let _ = app.state::<session::Handle>().start(&phrase, "dry-run");
             }
 
             if std::env::var_os("OPENDIVE_MODELTEST").is_some() {

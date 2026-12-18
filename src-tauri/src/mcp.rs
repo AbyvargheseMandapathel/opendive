@@ -11,6 +11,7 @@
 //!   if a newer one exists.
 //! - `session_stop` and Esc halt everything and release held keys and buttons.
 
+use crate::session::{next, Event, State};
 use crate::{capture, guard, input, instant, plan, safety, uia};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -18,9 +19,20 @@ use std::sync::Mutex;
 
 struct Session {
     frame: Option<capture::Frame>,
-    stopped: bool,
+    /// Ready, or Paused after a stop or a takeover. The same states and rules as the app.
+    state: State,
     last: Option<(instant::Action, usize)>,
     takeover: guard::Takeover,
+}
+
+/// Stop and takeover both land in Paused here: there is no run to wind down, only a caller to hold back.
+fn pause(s: &mut Session) {
+    if let Some(st) = next(s.state, Event::Takeover) {
+        s.state = st;
+    } else {
+        s.state = State::Paused;
+    }
+    input::release_all();
 }
 
 fn tools() -> Value {
@@ -48,9 +60,9 @@ fn tools() -> Value {
                 "required": ["command"]
             }
         },
-        { "name": "session_status", "description": "Whether the session is running or stopped, and the newest observation_id.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "session_stop", "description": "Stop at once: refuse further actions and release any held keys or mouse buttons.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "session_resume", "description": "Allow actions again after session_stop.", "inputSchema": { "type": "object", "properties": {} } }
+        { "name": "session_status", "description": "The session state (ready or paused) and the newest observation_id and elements_id.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "session_stop", "description": "Pause at once: refuse further actions and release any held keys or mouse buttons.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "session_resume", "description": "Allow actions again after session_stop or a takeover.", "inputSchema": { "type": "object", "properties": {} } }
     ])
 }
 
@@ -88,11 +100,10 @@ fn act(sess: &Mutex<Session>, memory: &instant::SharedMemory, args: &Value) -> V
     }
     let mut s = sess.lock().unwrap();
     if input::esc_down() {
-        s.stopped = true;
-        input::release_all();
+        pause(&mut s);
     }
-    if s.stopped {
-        return text(json!({ "status": "stopped", "detail": "The session is stopped. Call session_resume to continue." }));
+    if s.state != State::Ready {
+        return text(json!({ "status": "paused", "detail": "The session is paused. Call session_resume to continue." }));
     }
     // Fence: a command naming a control must be aimed at the newest control list.
     let by_element = plan::names_element(&command);
@@ -121,8 +132,8 @@ fn act(sess: &Mutex<Session>, memory: &instant::SharedMemory, args: &Value) -> V
         return text(json!({ "status": "needs_observation", "detail": "Call desktop_observe and pass its observation_id." }));
     }
     if s.takeover.happened() {
-        s.stopped = true;
-        return text(json!({ "status": "stopped", "detail": "A person moved the mouse, so the session stopped. Call session_resume once they are done." }));
+        pause(&mut s);
+        return text(json!({ "status": "paused", "detail": "A person moved the mouse, so the session paused. Call session_resume once they are done." }));
     }
     let streak = match &s.last {
         Some((a, n)) if *a == m.action => n + 1,
@@ -165,18 +176,18 @@ fn call(sess: &Mutex<Session>, memory: &instant::SharedMemory, name: &str, args:
         "desktop_act" => act(sess, memory, args),
         "session_status" => {
             let s = sess.lock().unwrap();
-            text(json!({ "state": if s.stopped { "stopped" } else { "ready" }, "latest_observation_id": capture::latest_id() }))
+            text(json!({ "state": s.state, "latest_observation_id": capture::latest_id(), "latest_elements_id": uia::latest_epoch() }))
         }
         "session_stop" => {
-            sess.lock().unwrap().stopped = true;
-            input::release_all();
-            text(json!({ "state": "stopped" }))
+            let mut s = sess.lock().unwrap();
+            pause(&mut s);
+            text(json!({ "state": s.state }))
         }
         "session_resume" => {
             let mut s = sess.lock().unwrap();
-            s.stopped = false;
+            s.state = State::Ready; // no run to restart here: resuming just lets the caller act again
             s.takeover = guard::Takeover::default();
-            text(json!({ "state": "ready" }))
+            text(json!({ "state": s.state }))
         }
         _ => return None,
     })
@@ -210,7 +221,7 @@ pub fn print_config() -> String {
 }
 
 pub fn serve() -> i32 {
-    let sess = Mutex::new(Session { frame: None, stopped: false, last: None, takeover: guard::Takeover::default() });
+    let sess = Mutex::new(Session { frame: None, state: State::Ready, last: None, takeover: guard::Takeover::default() });
     let memory: instant::SharedMemory = Mutex::new(instant::Memory::default());
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
@@ -238,7 +249,7 @@ mod tests {
     use super::*;
 
     fn rig() -> (Mutex<Session>, instant::SharedMemory) {
-        (Mutex::new(Session { frame: None, stopped: false, last: None, takeover: guard::Takeover::default() }), Mutex::new(instant::Memory::default()))
+        (Mutex::new(Session { frame: None, state: State::Ready, last: None, takeover: guard::Takeover::default() }), Mutex::new(instant::Memory::default()))
     }
 
     fn rpc(method: &str, params: Value) -> Value {
@@ -281,7 +292,7 @@ mod tests {
         let (s, m) = rig();
         handle(&s, &m, &rpc("tools/call", json!({ "name": "session_stop", "arguments": {} })));
         let r = handle(&s, &m, &rpc("tools/call", json!({ "name": "desktop_act", "arguments": { "command": "scroll down" } }))).unwrap();
-        assert_eq!(status(&r), "stopped");
+        assert_eq!(status(&r), "paused");
         handle(&s, &m, &rpc("tools/call", json!({ "name": "session_resume", "arguments": {} })));
         let st = handle(&s, &m, &rpc("tools/call", json!({ "name": "session_status", "arguments": {} }))).unwrap();
         assert!(st["result"]["content"][0]["text"].as_str().unwrap().contains("ready"));

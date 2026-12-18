@@ -14,12 +14,13 @@ type VoiceEvent =
   | { kind: "final"; text: string }
   | { kind: "empty" }
   | { kind: "error"; message: string };
-type PlanEvent =
+type SessionState = "ready" | "running" | "reviewing" | "paused" | "stopping";
+type PlanEvent = { generation?: number } & (
   | { kind: "step"; text: string; ms: number; status: string }
   | { kind: "confirm"; reason: string; text: string }
   | { kind: "note"; text: string }
   | { kind: "done"; ms: number }
-  | { kind: "error"; message: string };
+  | { kind: "error"; message: string });
 interface RunResult { matched: boolean; heard: string; steps: Step[]; error: string | null }
 interface Run {
   id: number;
@@ -93,6 +94,8 @@ export default function App() {
   const [cfg, setCfg] = useState<Cfg | null>(DEMO ? DEMO_CFG : null);
   const [confirm, setConfirm] = useState<{ reason: string; text: string } | null>(DEMO === "confirm" ? { reason: "Alt+F4 closes the current window", text: "press alt+f4" } : null);
   const planId = useRef(0);
+  const genRef = useRef(0);
+  const [session, setSession] = useState<SessionState>("ready");
   const [listening, setListening] = useState(DEMO === "listening" || DEMO === "pilllisten");
   const [expanded, setExpanded] = useState(DEMO ? !DEMO.startsWith("pill") : false);
   const [flash, setFlash] = useState(DEMO === "pilldone");
@@ -166,7 +169,13 @@ export default function App() {
 
   useEffect(() => {
     if (!DEMO) invoke<Cfg>("get_settings").then(setCfg).catch(() => {});
+    const ses = listen<{ state: SessionState; generation: number }>("session", ({ payload }) => {
+      setSession(payload.state);
+      if (payload.generation > genRef.current) genRef.current = payload.generation;
+    });
     const un = listen<PlanEvent>("plan", ({ payload: e }) => {
+      // An event from an older run than the newest one is stale: ignore it.
+      if (e.generation !== undefined && e.generation < genRef.current) return;
       const id = planId.current;
       const upd = (f: (r: Run) => Run) => setRun((r) => (r && r.id === id ? f(r) : r));
       if (e.kind === "step") upd((r) => ({ ...r, steps: [...r.steps, { text: e.text, ms: e.ms, status: e.status }], shown: 999 }));
@@ -175,7 +184,7 @@ export default function App() {
       else if (e.kind === "error") upd((r) => ({ ...r, phase: "error", note: e.message }));
       else if (e.kind === "done") { setConfirm(null); upd((r) => ({ ...r, phase: r.phase === "error" ? "error" : "done", elapsed: e.ms / 1000 })); }
     });
-    return () => void un.then((f) => f());
+    return () => { void un.then((f) => f()); void ses.then((f) => f()); };
   }, []);
 
   useEffect(() => {
@@ -202,7 +211,7 @@ export default function App() {
     return () => clearTimeout(t);
   }, [run]);
 
-  const buddy: BuddyState = listening ? "listening" : busy ? "working" : !run ? "idle" : run.phase === "error" || run.phase === "unmatched" ? "error" : run.phase === "done" ? "done" : "working";
+  const buddy: BuddyState = listening ? "listening" : session === "paused" ? "paused" : busy ? "working" : !run ? "idle" : run.phase === "error" || run.phase === "unmatched" ? "error" : run.phase === "done" ? "done" : "working";
   const status: BuddyState = listening ? "listening" : busy ? "working" : run?.phase === "unmatched" ? "waiting" : buddy;
 
   const submit = useCallback(async (override?: string) => {
@@ -313,7 +322,7 @@ export default function App() {
         {run ? (
           <section>
             <h6>Now</h6>
-            <RunCard run={run} busy={busy || run.phase === "running"} confirm={confirm} />
+            <RunCard run={run} busy={busy || run.phase === "running"} confirm={confirm} session={session} />
           </section>
         ) : (
           <section className="empty">
@@ -347,7 +356,7 @@ export default function App() {
   );
 }
 
-function RunCard({ run, busy, confirm }: { run: Run; busy: boolean; confirm: { reason: string; text: string } | null }) {
+function RunCard({ run, busy, confirm, session }: { run: Run; busy: boolean; confirm: { reason: string; text: string } | null; session: SessionState }) {
   const failed = run.phase === "error" || run.phase === "unmatched";
   // Steps stay hidden until you ask for them; confirmations and errors always show.
   const [showSteps, setShowSteps] = useState(DEMO === "plan" || DEMO === "instant");
@@ -358,7 +367,7 @@ function RunCard({ run, busy, confirm }: { run: Run; busy: boolean; confirm: { r
         <strong className="card-title">{run.title}</strong>
         <span className="mono dim">{clock(run.elapsed)}</span>
         <button className="link" onClick={() => setShowSteps((v) => !v)}>{showSteps ? "Hide steps" : `Steps (${run.shown})`}</button>
-        <button className="stop" disabled={!busy} onClick={() => invoke("cancel_run")}><i />Stop</button>
+        <button className="stop" disabled={!busy || session === "stopping"} onClick={() => invoke("cancel_run")}><i />{session === "stopping" ? "Stopping\u2026" : "Stop"}</button>
       </div>
       {!showSteps && last && !confirm && !failed && <div className="summary">{last.text}</div>}
       <ol className="steps">
@@ -371,6 +380,18 @@ function RunCard({ run, busy, confirm }: { run: Run; busy: boolean; confirm: { r
         ))}
         {showSteps && run.phase === "running" && !confirm && (
           <li className="active"><span className="mark ring" /><span className="label strong">Working</span></li>
+        )}
+        {session === "paused" && busy && (
+          <li className="confirm">
+            <div className="confirm-box">
+              <strong>Paused</strong>
+              <p>You moved the mouse, so I stopped. Resume and I will look at the screen again, or stop here.</p>
+              <div className="confirm-actions">
+                <button className="btn primary" onClick={() => invoke("resume_run")}>Resume</button>
+                <button className="btn" onClick={() => invoke("cancel_run")}>Stop</button>
+              </div>
+            </div>
+          </li>
         )}
         {confirm && (
           <li className="confirm">

@@ -104,6 +104,16 @@ The mark changes with state: idle, listening, working, waiting, paused, error an
 2. **Planner path.** Otherwise the phrase (plus a screenshot, if enabled) goes to Claude. The reply streams in; each complete line is parsed, checked by the safety gate and executed at once.
 3. **Look, act, check.** If the model ends with `look`, OpenDive waits a moment, takes a fresh screenshot and goes again, for up to 6 rounds. Before each new round the fast model can answer "is the task already complete?" and end the run.
 
+### One owner for every run
+
+A single owner thread (`session.rs`) holds the state of a run. The UI, the hotkey, Esc and the planner only send it messages, so they cannot race.
+
+- **States:** Ready, Running, Reviewing (waiting for your yes or no), Paused (you moved the mouse), Stopping. Every legal move is one pure function, `next`, covered by tests.
+- **Generations:** each run has a number, and every event carries it, so a late event from an old run is dropped.
+- **No loose threads:** each run is a thread the owner joins. It goes back to Ready only after the run has wound down and any held keys or buttons are released, even if the run panicked.
+- **Newest wins:** starting a run while one is live stops the old one first.
+- **Pause, not quit:** if you move the mouse mid-run, it pauses. Resume re-reads the screen and re-plans.
+
 ## Instant commands
 
 These need no model, network or key.
